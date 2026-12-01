@@ -24,7 +24,8 @@ amcl:
     scan_topic: /scan
     tf_broadcast: true
     robot_model_type: nav2_amcl::DifferentialMotionModel
-    laser_model_type: likelihood_field
+    laser_model_type: likelihood_field_prob
+    do_beamskip: true
     laser_min_range: 0.5
     laser_max_range: 12.0
     max_beams: 90
