@@ -8,13 +8,12 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.executors import SingleThreadedExecutor
-from sensor_msgs.msg import CompressedImage, PointCloud2, Imu, CameraInfo
+from sensor_msgs.msg import CompressedImage, Imu, CameraInfo
 from geometry_msgs.msg import Twist, PoseStamped
 from visualization_msgs.msg import MarkerArray, Marker
 from std_msgs.msg import String
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from cv_bridge import CvBridge
-from sensor_msgs_py import point_cloud2
 
 from PyQt5.QtWidgets import QApplication, QMainWindow, QLabel, QVBoxLayout, QHBoxLayout, QWidget, QGroupBox, QPushButton
 from PyQt5.QtGui import QImage, QPixmap
@@ -24,10 +23,11 @@ import cv2
 class BasestationNode(Node):
     def __init__(self):
         super().__init__('basestation_gui_node')
-        self.bridge = CvBridge()
+        self.declare_parameter('camera_off', False)
+        self.camera_off = self.get_parameter('camera_off').value
+        self.bridge = CvBridge() if not self.camera_off else None
         self.state_lock = threading.Lock()
         self.latest_cv_image = None
-        self.latest_lidar_image = None
         self.mission_status = 'Waiting for robot'
         self.last_command_time = float('-inf')
         self.linear_speed = 0.0
@@ -48,16 +48,21 @@ class BasestationNode(Node):
             depth=1
         )
 
-        self.create_subscription(CompressedImage, '/camera/camera/color/image_raw/compressed', self.image_callback, video_qos)
         self.create_subscription(Twist, '/cmd_vel', self.telemetry_callback, 10)
         self.create_subscription(String, '/mission_control', self.status_callback, 10)
-        self.create_subscription(PointCloud2, '/reduced_lidar_points', self.lidar_callback, video_qos)
         self.create_subscription(Imu, '/camera/camera/imu', self.imu_callback, video_qos)
-        
-        # Small metadata messages annotate the existing compressed video locally.
-        self.create_subscription(CameraInfo, '/camera/camera/color/camera_info', self.camera_info_callback, video_qos)
-        self.create_subscription(MarkerArray, '/perception/markers', self.detection_markers_callback, video_qos)
-        self.create_subscription(PoseStamped, '/perception/box_pose', self.detection_pose_callback, video_qos)
+
+        if not self.camera_off:
+            self.create_subscription(
+                CompressedImage, '/camera/camera/color/image_raw/compressed',
+                self.image_callback, video_qos)
+            # Metadata annotates the compressed video locally.
+            self.create_subscription(CameraInfo, '/camera/camera/color/camera_info',
+                                     self.camera_info_callback, video_qos)
+            self.create_subscription(MarkerArray, '/perception/markers',
+                                     self.detection_markers_callback, video_qos)
+            self.create_subscription(PoseStamped, '/perception/box_pose',
+                                     self.detection_pose_callback, video_qos)
 
         # Publisher for Mission Control
         self.mission_pub = self.create_publisher(String, '/mission_control', 10)
@@ -180,35 +185,6 @@ class BasestationNode(Node):
             with self.state_lock:
                 self.mission_status = msg.data[6:]
 
-    def lidar_callback(self, msg):
-        # Sensor-frame projection, +/-10 m. Measured robot forward is down in this view.
-        fields = point_cloud2.read_points(msg, field_names=('x', 'y', 'z')).reshape(-1)
-        points = np.column_stack([fields[name] for name in ('x', 'y', 'z')])
-        points = points[np.isfinite(points).all(axis=1) & (np.abs(points[:, :2]) < 10).all(axis=1)]
-        pixels = (200 - points[:, [1, 0]] * 20).astype(int)
-        # Fixed sensor-relative scale prevents colors shifting between frames.
-        heights = np.full(401 * 401, -np.inf)
-        np.maximum.at(heights, pixels[:, 1] * 401 + pixels[:, 0], points[:, 2])
-        occupied = np.isfinite(heights)
-        levels = np.zeros(heights.shape, dtype=np.uint8)
-        levels[occupied] = (np.clip((heights[occupied] + 1.0) / 3.0, 0, 1) * 255).astype(np.uint8)
-        # OpenCV outputs BGR; the LiDAR QImage below expects RGB.
-        colors = cv2.applyColorMap(levels.reshape(401, 401), cv2.COLORMAP_JET)[:, :, ::-1]
-        image = np.zeros((401, 401, 3), dtype=np.uint8)
-        mask = occupied.reshape(401, 401)
-        image[mask] = colors[mask]
-        cv2.putText(image, 'Height: blue <= -1m / red >= +2m', (8, 390),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
-        # Center-mounted LiDAR: 0.52 m front/back, 0.49 m across, at 20 px/m.
-        # Subpixel coordinates preserve the measured dimensions before rasterizing.
-        half_width, half_length = 0.49 * 20 / 2, 0.52 * 20 / 2
-        corner_min = (round((200-half_width)*256), round((200-half_length)*256))
-        corner_max = (round((200+half_width)*256), round((200+half_length)*256))
-        cv2.rectangle(image, corner_min, corner_max, (255, 255, 255), 1, shift=8)
-        cv2.arrowedLine(image, (200, 198), (200, 204), (255, 255, 255), 1, tipLength=0.5)
-        with self.state_lock:
-            self.latest_lidar_image = image
-
     def telemetry_callback(self, msg):
         with self.state_lock:
             self.last_command_time = time.monotonic()
@@ -232,18 +208,18 @@ class BasestationGUI(QMainWindow):
         super().__init__()
         self.node = node
         self.setWindowTitle("Robot Basestation Control")
-        self.resize(1000, 650)
+        self.resize(360 if node.camera_off else 1000, 650)
 
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QHBoxLayout(central_widget)
 
-        # Left Column: Video
-        self.video_label = QLabel("Waiting for Camera Feed...")
-        self.video_label.setAlignment(Qt.AlignCenter)
-        self.video_label.setMinimumSize(640, 480)
-        self.video_label.setStyleSheet("background-color: black; color: white;")
-        main_layout.addWidget(self.video_label, stretch=2)
+        if not node.camera_off:
+            self.video_label = QLabel("Waiting for Camera Feed...")
+            self.video_label.setAlignment(Qt.AlignCenter)
+            self.video_label.setMinimumSize(640, 480)
+            self.video_label.setStyleSheet("background-color: black; color: white;")
+            main_layout.addWidget(self.video_label, stretch=2)
 
         # Right Column
         right_layout = QVBoxLayout()
@@ -291,16 +267,6 @@ class BasestationGUI(QMainWindow):
         control_group.setLayout(control_inner)
         right_layout.addWidget(control_group)
 
-        # LiDAR
-        lidar_group = QGroupBox("VLP-16 height (sensor frame, ±10 m)")
-        self.lidar_label = QLabel("Waiting for /reduced_lidar_points")
-        self.lidar_label.setAlignment(Qt.AlignCenter)
-        self.lidar_label.setStyleSheet("background-color: #2b2b2b; color: #00ff00;")
-        lidar_layout = QVBoxLayout()
-        lidar_layout.addWidget(self.lidar_label)
-        lidar_group.setLayout(lidar_layout)
-        right_layout.addWidget(lidar_group, stretch=1)
-
         main_layout.addLayout(right_layout, stretch=1)
 
         self.display_timer = QTimer(self)
@@ -308,13 +274,11 @@ class BasestationGUI(QMainWindow):
         self.display_timer.start(30)
 
     def refresh_display(self):
-        # Transfer references only; decoding, overlays and LiDAR run outside Qt.
+        # Transfer references only; decoding and overlays run outside Qt.
         # Clearing slots under the lock cannot discard a newly published frame.
         with self.node.state_lock:
             camera_image = self.node.latest_cv_image
-            image = self.node.latest_lidar_image
             self.node.latest_cv_image = None
-            self.node.latest_lidar_image = None
             last_command_time = self.node.last_command_time
             mission_status = self.node.mission_status
             linear_speed = self.node.linear_speed
@@ -328,10 +292,6 @@ class BasestationGUI(QMainWindow):
             qt_img = QImage(rgb_image.data, w, h, ch * w, QImage.Format_RGB888)
             self.video_label.setPixmap(QPixmap.fromImage(qt_img).scaled(self.video_label.size(), Qt.KeepAspectRatio))
 
-        if image is not None:
-            qt_image = QImage(image.data, 401, 401, image.strides[0], QImage.Format_RGB888)
-            self.lidar_label.setPixmap(QPixmap.fromImage(qt_image).scaled(
-                self.lidar_label.size(), Qt.KeepAspectRatio))
         connected = time.monotonic() - last_command_time < 1.0
         self.status_label.setText(mission_status if connected else 'Robot commands unavailable')
         if not connected:
