@@ -51,7 +51,9 @@ def launch_setup(context):
     actions.extend([
         Node(package='rtabmap_odom', executable='icp_odometry', name='icp_odometry',
              output='screen', parameters=[params],
-             remappings=[('scan_cloud', value('lidar_topic'))]),
+             # ICP selects whichever input arrives first. Reserve /scan for AMCL and Nav2.
+             remappings=[('scan_cloud', value('lidar_topic')),
+                         ('scan', '~/unused_scan')]),
         Node(package='pointcloud_to_laserscan', executable='pointcloud_to_laserscan_node',
              name='scan_converter', output='screen', parameters=[config],
              remappings=[('cloud_in', value('lidar_topic')), ('scan', '/scan')]),
