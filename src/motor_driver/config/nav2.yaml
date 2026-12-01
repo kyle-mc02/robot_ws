@@ -78,11 +78,11 @@ controller_server:
       debug_trajectory_details: true
       min_vel_x: 0.0
       min_vel_y: 0.0
-      max_vel_x: 0.05
+      max_vel_x: 0.15
       max_vel_y: 0.0
-      max_vel_theta: 0.2
+      max_vel_theta: 0.3
       min_speed_xy: 0.0
-      max_speed_xy: 0.05
+      max_speed_xy: 0.15
       min_speed_theta: 0.0
       acc_lim_x: 0.1
       acc_lim_y: 0.0
@@ -201,8 +201,8 @@ velocity_smoother:
     smoothing_frequency: 20.0
     feedback: OPEN_LOOP
     scale_velocities: false
-    max_velocity: [0.05, 0.0, 0.2]
-    min_velocity: [-0.15, 0.0, -0.2]
+    max_velocity: [0.15, 0.0, 0.3]
+    min_velocity: [-0.10, 0.0, -0.3]
     max_accel: [0.1, 0.0, 0.4]
     max_decel: [-0.3, 0.0, -0.8]
     deadband_velocity: [0.0, 0.0, 0.0]
@@ -223,7 +223,7 @@ behavior_server:
       plugin: nav2_behaviors::BackUp
     wait:
       plugin: nav2_behaviors::Wait
-    max_rotational_vel: 0.2
+    max_rotational_vel: 0.3
     min_rotational_vel: 0.05
     rotational_acc_lim: 0.4
 waypoint_follower:

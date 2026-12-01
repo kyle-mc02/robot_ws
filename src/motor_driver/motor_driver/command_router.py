@@ -1,9 +1,33 @@
 """Select manual or Nav2 velocity commands; start stopped."""
+import math
 import time
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from std_msgs.msg import String
+
+# Estimated from measured timed-course segments. These gains are open loop.
+FORWARD_REQUEST_PER_MPS = 0.05 / (3.0 / 6.9)
+TURN_REQUEST_PER_RAD_PER_SEC = 0.2 / ((math.pi / 2.0) / 1.92)
+# Match the physical-unit limits in config/nav2.yaml.
+NAV2_MAX_FORWARD = 0.15
+NAV2_MAX_REVERSE = 0.10
+NAV2_MAX_YAW_RATE = 0.30
+
+
+def nav2_driver_command(command):
+    velocity = command.linear.x
+    yaw_rate = command.angular.z
+    output = Twist()
+    if not math.isfinite(velocity) or not math.isfinite(yaw_rate):
+        return output
+
+    linear_limit = NAV2_MAX_FORWARD if velocity >= 0.0 else NAV2_MAX_REVERSE
+    scale = max(1.0, abs(velocity) / linear_limit, abs(yaw_rate) / NAV2_MAX_YAW_RATE)
+    output.linear.x = (velocity / scale) * FORWARD_REQUEST_PER_MPS
+    output.angular.z = (yaw_rate / scale) * TURN_REQUEST_PER_RAD_PER_SEC
+    return output
+
 
 class CommandRouter(Node):
     def __init__(self):
@@ -27,7 +51,7 @@ class CommandRouter(Node):
 
     def accept(self, msg, mode):
         if self.mode == mode:
-            self.command = msg
+            self.command = nav2_driver_command(msg) if mode == 'NAV2' else msg
             self.received = time.monotonic()
 
     def tick(self):
