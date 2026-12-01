@@ -88,7 +88,7 @@ def generate_launch_description():
         DeclareLaunchArgument('lidar_topic', default_value='/velodyne_points'),
         DeclareLaunchArgument('lidar_frame', default_value='velodyne'),
         DeclareLaunchArgument('lidar_height', default_value='.95'),
-        DeclareLaunchArgument('lidar_yaw', default_value='0'),
+        DeclareLaunchArgument('lidar_yaw', default_value=str(math.pi)),
         DeclareLaunchArgument('publish_lidar_tf', default_value='true', choices=['true', 'false']),
         OpaqueFunction(function=launch_setup),
     ])

@@ -131,6 +131,7 @@ local_costmap:
         scan:
           topic: /scan
           data_type: LaserScan
+          max_obstacle_height: 1.5
           marking: true
           clearing: true
           obstacle_min_range: 0.5
@@ -163,6 +164,7 @@ global_costmap:
         scan:
           topic: /scan
           data_type: LaserScan
+          max_obstacle_height: 1.5
           marking: true
           clearing: true
           obstacle_min_range: 0.5
