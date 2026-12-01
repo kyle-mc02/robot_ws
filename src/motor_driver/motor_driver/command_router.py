@@ -9,6 +9,12 @@ from std_msgs.msg import String
 # Estimated from measured timed-course segments. These gains are open loop.
 FORWARD_REQUEST_PER_MPS = 0.05 / (3.0 / 6.9)
 TURN_REQUEST_PER_RAD_PER_SEC = 0.2 / ((math.pi / 2.0) / 1.92)
+
+# Initial floor-test settings for track breakaway, in Nav2 command units.
+NAV2_MIN_FORWARD = 0.08
+NAV2_MIN_PIVOT = 0.35
+FORWARD_REQUEST_SCALE = 1.05
+TURN_REQUEST_SCALE = 1.12
 # Match the physical-unit limits in config/nav2.yaml.
 NAV2_MAX_FORWARD = 0.18
 NAV2_MAX_REVERSE = 0.10
@@ -24,8 +30,17 @@ def nav2_driver_command(command):
 
     linear_limit = NAV2_MAX_FORWARD if velocity >= 0.0 else NAV2_MAX_REVERSE
     scale = max(1.0, abs(velocity) / linear_limit, abs(yaw_rate) / NAV2_MAX_YAW_RATE)
-    output.linear.x = (velocity / scale) * FORWARD_REQUEST_PER_MPS
-    output.angular.z = (yaw_rate / scale) * TURN_REQUEST_PER_RAD_PER_SEC
+    velocity /= scale
+    yaw_rate /= scale
+    if velocity > 0.0:
+        velocity = max(velocity, NAV2_MIN_FORWARD)
+    elif velocity == 0.0 and yaw_rate != 0.0:
+        # Apply the breakaway floor only when spinning in place.
+        yaw_rate = math.copysign(max(abs(yaw_rate), NAV2_MIN_PIVOT), yaw_rate)
+
+    forward_scale = FORWARD_REQUEST_SCALE if velocity > 0.0 else 1.0
+    output.linear.x = velocity * FORWARD_REQUEST_PER_MPS * forward_scale
+    output.angular.z = yaw_rate * TURN_REQUEST_PER_RAD_PER_SEC * TURN_REQUEST_SCALE
     return output
 
 
