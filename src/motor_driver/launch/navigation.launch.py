@@ -66,12 +66,19 @@ def launch_setup(context):
     # Use just the servers needed here, independent of distro bringup additions.
     servers = [('nav2_planner', 'planner_server'), ('nav2_controller', 'controller_server'),
                ('nav2_smoother', 'smoother_server'), ('nav2_behaviors', 'behavior_server'),
-               ('nav2_bt_navigator', 'bt_navigator'), ('nav2_waypoint_follower', 'waypoint_follower')]
+               ('nav2_bt_navigator', 'bt_navigator'), ('nav2_waypoint_follower', 'waypoint_follower'),
+               ('nav2_velocity_smoother', 'velocity_smoother')]
     output = '/navigation/cmd_vel' if value('drive_enabled') == 'true' else '/navigation/cmd_vel_preview'
+    raw_velocity = '/navigation/cmd_vel_raw'
+    velocity_remaps = {
+        'controller_server': [('cmd_vel', raw_velocity)],
+        'behavior_server': [('cmd_vel', raw_velocity)],
+        'velocity_smoother': [('cmd_vel', raw_velocity), ('cmd_vel_smoothed', output)],
+    }
     for package, executable in servers:
         actions.append(Node(package=package, executable=executable, name=executable,
                             output='screen', parameters=[config],
-                            remappings=[('cmd_vel', output)]))
+                            remappings=velocity_remaps.get(executable, [])))
     actions.append(Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
                         name='lifecycle_manager_navigation', output='screen',
                         parameters=[{'autostart': True, 'use_sim_time': False,
