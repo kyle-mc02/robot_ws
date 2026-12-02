@@ -16,9 +16,9 @@ NAV2_MIN_PIVOT = 0.35
 FORWARD_REQUEST_SCALE = 1.05
 TURN_REQUEST_SCALE = 1.12
 # Match the physical-unit limits in config/nav2.yaml.
-NAV2_MAX_FORWARD = 0.198
+NAV2_MAX_FORWARD = 0.2178
 NAV2_MAX_REVERSE = 0.10
-NAV2_MAX_YAW_RATE = 0.418
+NAV2_MAX_YAW_RATE = 0.4598
 
 
 def nav2_driver_command(command):

@@ -4,7 +4,7 @@ import math
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import NavigateToPose, Spin
 from nav_msgs.msg import Path
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
@@ -36,6 +36,7 @@ class WaypointReturn(Node):
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
         self.client = ActionClient(self, NavigateToPose, '/navigate_to_pose')
+        self.spin_client = ActionClient(self, Spin, '/spin')
         self.server = ActionServer(
             self, NavigateToPose, '/live_waypoint', self.execute_outbound,
             goal_callback=self.accept_outbound, cancel_callback=self.cancel_outbound)
@@ -163,13 +164,13 @@ class WaypointReturn(Node):
         self.request_stop()
         return CancelResponse.ACCEPT
 
-    async def navigate(self, request, feedback=None):
-        if self.stop_requested or not self.client.server_is_ready():
-            return GoalStatus.STATUS_ABORTED, NavigateToPose.Result()
-        self.active_goal = await self.client.send_goal_async(request, feedback_callback=feedback)
+    async def run_action(self, client, request, feedback=None):
+        if self.stop_requested or not client.server_is_ready():
+            return GoalStatus.STATUS_ABORTED, None
+        self.active_goal = await client.send_goal_async(request, feedback_callback=feedback)
         try:
             if not self.active_goal.accepted:
-                return GoalStatus.STATUS_ABORTED, NavigateToPose.Result()
+                return GoalStatus.STATUS_ABORTED, None
             if self.stop_requested:
                 self.active_goal.cancel_goal_async()
             response = await self.active_goal.get_result_async()
@@ -182,8 +183,8 @@ class WaypointReturn(Node):
         self.outbound_goal = goal.request.pose
         self.outbound_plan = None
         try:
-            status, result = await self.navigate(
-                goal.request, lambda feedback: goal.publish_feedback(feedback.feedback))
+            status, result = await self.run_action(
+                self.client, goal.request, lambda feedback: goal.publish_feedback(feedback.feedback))
             if goal.is_cancel_requested:
                 goal.canceled()
                 self.message = 'Outbound goal canceled'
@@ -200,7 +201,7 @@ class WaypointReturn(Node):
             else:
                 goal.abort()
                 self.message = 'Outbound goal stopped or failed'
-            return result
+            return result if result is not None else NavigateToPose.Result()
         except Exception as error:
             self.get_logger().error(f'Outbound action failed: {error}')
             if goal.is_cancel_requested:
@@ -237,16 +238,30 @@ class WaypointReturn(Node):
 
     async def execute_return(self):
         try:
+            first_leg = True
             while self.return_poses and not self.stop_requested:
                 leg = self.return_total - len(self.return_poses) + 1
                 self.message = f'Return leg {leg}/{self.return_total}'
                 self.publish_status()
-                if self.current_pose() is None:
+                current = self.current_pose()
+                if current is None:
                     self.message = 'Return paused. Live-map pose unavailable'
                     return
                 pose = deepcopy(self.return_poses[0])
+                turn = turnaround_angle(current, pose) if first_leg else 0.0
+                first_leg = False
+                if turn:
+                    self.message = f'Return leg {leg}/{self.return_total}: turning around'
+                    self.publish_status()
+                    spin = Spin.Goal(target_yaw=turn, time_allowance=Duration(seconds=20).to_msg())
+                    status, _ = await self.run_action(self.spin_client, spin)
+                    if status != GoalStatus.STATUS_SUCCEEDED or self.stop_requested:
+                        self.message = 'Turnaround stopped or failed. Retry to resume'
+                        return
+                    self.message = f'Return leg {leg}/{self.return_total}'
+                    self.publish_status()
                 pose.header.stamp = self.get_clock().now().to_msg()
-                status, _ = await self.navigate(NavigateToPose.Goal(pose=pose))
+                status, _ = await self.run_action(self.client, NavigateToPose.Goal(pose=pose))
                 if status != GoalStatus.STATUS_SUCCEEDED or self.stop_requested:
                     self.message = 'Return stopped or failed. Retry to resume'
                     return
@@ -257,6 +272,22 @@ class WaypointReturn(Node):
             self.message = 'Return action failed. Retry to resume'
         finally:
             self.operation = None
+
+
+def turnaround_angle(current, target):
+    """Commit to one turn direction when the first return target is almost directly behind."""
+    dx = target.pose.position.x - current.pose.position.x
+    dy = target.pose.position.y - current.pose.position.y
+    if math.hypot(dx, dy) <= 0.20:
+        return 0.0
+    q = current.pose.orientation
+    yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                     1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+    heading_error = math.atan2(dy, dx) - yaw
+    turn = math.atan2(math.sin(heading_error), math.cos(heading_error))
+    if abs(turn) < math.radians(165):
+        return 0.0
+    return turn % math.tau
 
 
 def return_route(home, history, current):
