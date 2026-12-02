@@ -64,7 +64,11 @@ def launch_setup(context):
                ('nav2_smoother', 'smoother_server'), ('nav2_behaviors', 'behavior_server'),
                ('nav2_bt_navigator', 'bt_navigator'), ('nav2_waypoint_follower', 'waypoint_follower'),
                ('nav2_velocity_smoother', 'velocity_smoother')]
-    output = '/navigation/cmd_vel' if value('drive_enabled') == 'true' else '/navigation/cmd_vel_preview'
+    drive_enabled = value('drive_enabled') == 'true'
+    output = '/navigation/cmd_vel' if drive_enabled else '/navigation/cmd_vel_preview'
+    actions.append(Node(package='motor_driver', executable='waypoint_return',
+                        name='waypoint_return', output='screen',
+                        parameters=[{'drive_enabled': drive_enabled}]))
     raw_velocity = '/navigation/cmd_vel_raw'
     velocity_remaps = {
         'controller_server': [('cmd_vel', raw_velocity)],

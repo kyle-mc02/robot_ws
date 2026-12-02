@@ -1,0 +1,288 @@
+"""Record completed live-map goals and replay them in reverse order."""
+from copy import deepcopy
+import math
+
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import Path
+import rclpy
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.time import Time
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformException, TransformListener
+from visualization_msgs.msg import Marker, MarkerArray
+
+
+class WaypointReturn(Node):
+    def __init__(self):
+        super().__init__('waypoint_return')
+        self.drive_enabled = self.declare_parameter('drive_enabled', False).value
+        self.home = None
+        self.history = []
+        self.completed_plans = []
+        self.outbound_goal = None
+        self.outbound_plan = None
+        self.return_poses = None
+        self.return_total = 0
+        self.operation = None
+        self.stop_requested = False
+        self.active_goal = None
+        self.mode = 'ESTOP'
+        self.message = 'Set Home at the start pose'
+        self.buffer = Buffer()
+        self.listener = TransformListener(self.buffer, self)
+        self.client = ActionClient(self, NavigateToPose, '/navigate_to_pose')
+        self.server = ActionServer(
+            self, NavigateToPose, '/live_waypoint', self.execute_outbound,
+            goal_callback=self.accept_outbound, cancel_callback=self.cancel_outbound)
+        self.status = self.create_publisher(String, '/mission_control', 10)
+        self.markers = self.create_publisher(
+            MarkerArray, '/mission_waypoints',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_subscription(String, '/mission_control', self.control, 10)
+        self.create_subscription(Path, '/plan', self.capture_plan, 10)
+        self.create_timer(0.5, self.publish_status)
+        self.publish_markers()
+
+    def publish_status(self):
+        self.status.publish(String(data=f'ROUTE:{len(self.history)} recorded | {self.message}'))
+
+    def publish_markers(self):
+        markers = [Marker(action=Marker.DELETEALL)]
+        points = ([self.home] if self.home is not None else []) + self.history
+        for index, point in enumerate(points):
+            marker = Marker()
+            marker.header.frame_id = 'map'
+            marker.ns = 'mission_waypoints'
+            marker.id = index
+            marker.type = Marker.TEXT_VIEW_FACING
+            marker.action = Marker.ADD
+            marker.pose.position = deepcopy(point.pose.position)
+            marker.pose.position.z += 0.15
+            marker.pose.orientation.w = 1.0
+            marker.scale.z = 0.16
+            marker.color.r = 1.0
+            marker.color.g = 0.9
+            marker.color.a = 1.0
+            marker.text = 'Home' if index == 0 else str(index)
+            markers.append(marker)
+        for index, plan in enumerate(self.completed_plans, start=1):
+            marker = Marker()
+            marker.header.frame_id = 'map'
+            marker.ns = 'completed_outbound_plans'
+            marker.id = index
+            marker.type = Marker.LINE_STRIP
+            marker.action = Marker.ADD
+            marker.pose.orientation.w = 1.0
+            marker.pose.position.z = 0.03
+            marker.scale.x = 0.035
+            marker.color.g = 0.65
+            marker.color.b = 1.0
+            marker.color.a = 0.85
+            marker.points = [pose.pose.position for pose in plan.poses]
+            markers.append(marker)
+        self.markers.publish(MarkerArray(markers=markers))
+
+    def capture_plan(self, plan):
+        # The first plan covers the full leg. Later replans start farther along it.
+        if self.outbound_goal is None or self.outbound_plan is not None:
+            return
+        if plan.header.frame_id != 'map' or len(plan.poses) < 2:
+            return
+        target = self.outbound_goal.pose.position
+        end = plan.poses[-1].pose.position
+        # Allow the planner's 0.25 m goal tolerance plus one map cell.
+        if math.hypot(end.x - target.x, end.y - target.y) <= 0.30:
+            self.outbound_plan = plan
+
+    def current_pose(self):
+        try:
+            transform = self.buffer.lookup_transform('map', 'base_link', Time())
+        except TransformException:
+            return None
+        stamp = Time.from_msg(transform.header.stamp)
+        if abs((self.get_clock().now() - stamp).nanoseconds) > Duration(seconds=1).nanoseconds:
+            return None
+        result = PoseStamped(header=transform.header)
+        position = transform.transform.translation
+        result.pose.position.x = position.x
+        result.pose.position.y = position.y
+        result.pose.position.z = position.z
+        result.pose.orientation = transform.transform.rotation
+        return result
+
+    def control(self, msg):
+        command = msg.data
+        if command in ('MANUAL', 'ESTOP', 'STATE:MANUAL', 'STATE:ESTOP'):
+            mode = command.split(':')[-1]
+            # Preview can plan while the router holds ESTOP. Explicit stop commands still cancel it.
+            if self.operation and (command == mode or (self.drive_enabled and self.mode == 'NAV2')):
+                self.request_stop()
+            self.mode = mode
+        elif command == 'STATE:NAV2':
+            self.mode = 'NAV2'
+        elif command == 'SET_HOME' and self.operation is None:
+            pose = self.current_pose()
+            if pose is None:
+                self.message = 'Home needs a fresh live-map pose'
+                return
+            self.home = pose
+            self.history.clear()
+            self.completed_plans.clear()
+            self.return_poses = None
+            self.message = 'Home set. Click one Nav2 Goal at a time'
+            self.publish_markers()
+        elif command == 'RETURN_HOME' and self.operation is None:
+            self.start_return()
+
+    def accept_outbound(self, goal):
+        if self.operation or self.return_poses is not None:
+            return GoalResponse.REJECT
+        if self.drive_enabled and self.mode != 'NAV2':
+            self.message = 'Enable Nav2 Commands first'
+            return GoalResponse.REJECT
+        if goal.pose.header.frame_id != 'map' or not self.client.server_is_ready():
+            return GoalResponse.REJECT
+        # Reserve the mission before scheduling execution so a second request cannot race it.
+        self.operation = 'outbound'
+        self.stop_requested = False
+        return GoalResponse.ACCEPT
+
+    def request_stop(self):
+        if self.stop_requested:
+            return
+        self.stop_requested = True
+        if self.active_goal is not None:
+            self.active_goal.cancel_goal_async()
+
+    def cancel_outbound(self, _):
+        self.request_stop()
+        return CancelResponse.ACCEPT
+
+    async def navigate(self, request, feedback=None):
+        if self.stop_requested or not self.client.server_is_ready():
+            return GoalStatus.STATUS_ABORTED, NavigateToPose.Result()
+        self.active_goal = await self.client.send_goal_async(request, feedback_callback=feedback)
+        try:
+            if not self.active_goal.accepted:
+                return GoalStatus.STATUS_ABORTED, NavigateToPose.Result()
+            if self.stop_requested:
+                self.active_goal.cancel_goal_async()
+            response = await self.active_goal.get_result_async()
+            return response.status, response.result
+        finally:
+            self.active_goal = None
+
+    async def execute_outbound(self, goal):
+        self.message = 'Driving to outbound goal'
+        self.outbound_goal = goal.request.pose
+        self.outbound_plan = None
+        try:
+            status, result = await self.navigate(
+                goal.request, lambda feedback: goal.publish_feedback(feedback.feedback))
+            if goal.is_cancel_requested:
+                goal.canceled()
+                self.message = 'Outbound goal canceled'
+            elif status == GoalStatus.STATUS_SUCCEEDED and not self.stop_requested:
+                goal.succeed()
+                if self.home is not None:
+                    self.history.append(deepcopy(goal.request.pose))
+                    if self.outbound_plan is not None:
+                        self.completed_plans.append(self.outbound_plan)
+                    self.publish_markers()
+                    self.message = 'Waypoint recorded'
+                else:
+                    self.message = 'Goal complete. Set Home to record a route'
+            else:
+                goal.abort()
+                self.message = 'Outbound goal stopped or failed'
+            return result
+        except Exception as error:
+            self.get_logger().error(f'Outbound action failed: {error}')
+            if goal.is_cancel_requested:
+                goal.canceled()
+            else:
+                goal.abort()
+            self.message = 'Outbound action failed'
+            return NavigateToPose.Result()
+        finally:
+            self.outbound_goal = None
+            self.outbound_plan = None
+            self.operation = None
+
+    def start_return(self):
+        if self.drive_enabled and self.mode != 'NAV2':
+            self.message = 'Enable Nav2 Commands first'
+            return
+        if self.home is None or not self.history:
+            self.message = 'Set Home and complete an outbound goal first'
+            return
+        if self.return_poses == []:
+            self.message = 'Return complete. Set Home for a new route'
+            return
+        current = self.current_pose()
+        if current is None or not self.client.server_is_ready():
+            self.message = 'Return needs a fresh map pose and active Nav2'
+            return
+        if self.return_poses is None:
+            self.return_poses = return_route(self.home, self.history, current)
+            self.return_total = len(self.return_poses)
+        self.operation = 'return'
+        self.stop_requested = False
+        self.executor.create_task(self.execute_return)
+
+    async def execute_return(self):
+        try:
+            while self.return_poses and not self.stop_requested:
+                leg = self.return_total - len(self.return_poses) + 1
+                self.message = f'Return leg {leg}/{self.return_total}'
+                self.publish_status()
+                if self.current_pose() is None:
+                    self.message = 'Return paused. Live-map pose unavailable'
+                    return
+                pose = deepcopy(self.return_poses[0])
+                pose.header.stamp = self.get_clock().now().to_msg()
+                status, _ = await self.navigate(NavigateToPose.Goal(pose=pose))
+                if status != GoalStatus.STATUS_SUCCEEDED or self.stop_requested:
+                    self.message = 'Return stopped or failed. Retry to resume'
+                    return
+                self.return_poses.pop(0)
+            self.message = 'Return stopped' if self.stop_requested else 'Home reached'
+        except Exception as error:
+            self.get_logger().error(f'Return action failed: {error}')
+            self.message = 'Return action failed. Retry to resume'
+        finally:
+            self.operation = None
+
+
+def return_route(home, history, current):
+    route = list(reversed(deepcopy(history)))
+    destination = route[0].pose.position
+    position = current.pose.position
+    if math.hypot(destination.x - position.x, destination.y - position.y) <= 0.20:
+        route.pop(0)
+    route.append(deepcopy(home))
+    for pose, following in zip(route, route[1:]):
+        dx = following.pose.position.x - pose.pose.position.x
+        dy = following.pose.position.y - pose.pose.position.y
+        if math.hypot(dx, dy) > 0.001:
+            half_yaw = math.atan2(dy, dx) / 2.0
+            orientation = pose.pose.orientation
+            orientation.x = orientation.y = 0.0
+            orientation.z = math.sin(half_yaw)
+            orientation.w = math.cos(half_yaw)
+    return route
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = WaypointReturn()
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()

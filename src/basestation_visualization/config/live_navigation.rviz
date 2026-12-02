@@ -126,14 +126,14 @@ Visualization Manager:
     Value: false
   - Class: rviz_default_plugins/MarkerArray
     Enabled: true
-    Name: MarkerArray
+    Name: Mission Waypoints and Outbound Plans
     Namespaces: {}
     Topic:
       Depth: 5
-      Durability Policy: Volatile
+      Durability Policy: Transient Local
       History Policy: Keep Last
       Reliability Policy: Reliable
-      Value: /waypoints
+      Value: /mission_waypoints
     Value: true
   Enabled: true
   Global Options:

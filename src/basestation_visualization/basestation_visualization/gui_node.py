@@ -29,6 +29,8 @@ class BasestationNode(Node):
         self.state_lock = threading.Lock()
         self.latest_cv_image = None
         self.mission_status = 'Waiting for robot'
+        self.route_status = ''
+        self.last_route_time = float('-inf')
         self.last_command_time = float('-inf')
         self.linear_speed = 0.0
         self.angular_speed = 0.0
@@ -184,6 +186,10 @@ class BasestationNode(Node):
         if msg.data.startswith('STATE:'):
             with self.state_lock:
                 self.mission_status = msg.data[6:]
+        elif msg.data.startswith('ROUTE:'):
+            with self.state_lock:
+                self.route_status = msg.data[6:]
+                self.last_route_time = time.monotonic()
 
     def telemetry_callback(self, msg):
         with self.state_lock:
@@ -267,6 +273,20 @@ class BasestationGUI(QMainWindow):
         control_group.setLayout(control_inner)
         right_layout.addWidget(control_group)
 
+        self.route_group = QGroupBox("Live waypoint route")
+        route_layout = QVBoxLayout(self.route_group)
+        self.route_label = QLabel()
+        self.route_label.setWordWrap(True)
+        route_layout.addWidget(self.route_label)
+        home_button = QPushButton("Set Home")
+        home_button.clicked.connect(lambda: self.node.send_command('SET_HOME'))
+        route_layout.addWidget(home_button)
+        self.return_button = QPushButton("Return Home")
+        self.return_button.clicked.connect(lambda: self.node.send_command('RETURN_HOME'))
+        route_layout.addWidget(self.return_button)
+        self.route_group.hide()
+        right_layout.addWidget(self.route_group)
+
         main_layout.addLayout(right_layout, stretch=1)
 
         self.display_timer = QTimer(self)
@@ -281,6 +301,8 @@ class BasestationGUI(QMainWindow):
             self.node.latest_cv_image = None
             last_command_time = self.node.last_command_time
             mission_status = self.node.mission_status
+            route_status = self.node.route_status
+            last_route_time = self.node.last_route_time
             linear_speed = self.node.linear_speed
             angular_speed = self.node.angular_speed
             imu = self.node.imu
@@ -294,6 +316,10 @@ class BasestationGUI(QMainWindow):
 
         connected = time.monotonic() - last_command_time < 1.0
         self.status_label.setText(mission_status if connected else 'Robot commands unavailable')
+        route_connected = time.monotonic() - last_route_time < 2.0
+        self.route_group.setVisible(route_connected)
+        self.route_label.setText(route_status)
+        self.return_button.setEnabled(connected and mission_status == 'NAV2')
         if not connected:
             linear_speed = 0.0
             angular_speed = 0.0
