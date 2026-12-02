@@ -7,7 +7,7 @@ from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateThroughPoses, NavigateToPose, Spin
-from nav_msgs.msg import Path
+from nav_msgs.msg import Path as PlannedPath
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.duration import Duration
@@ -50,7 +50,7 @@ class WaypointReturn(Node):
             MarkerArray, '/mission_waypoints',
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(String, '/mission_control', self.control, 10)
-        self.create_subscription(Path, '/plan', self.capture_plan, 10)
+        self.create_subscription(PlannedPath, '/plan', self.capture_plan, 10)
         self.create_timer(0.5, self.publish_status)
         self.publish_markers()
 
