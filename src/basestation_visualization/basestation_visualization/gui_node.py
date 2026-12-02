@@ -275,16 +275,17 @@ class BasestationGUI(QMainWindow):
 
         self.route_group = QGroupBox("Live waypoint route")
         route_layout = QVBoxLayout(self.route_group)
-        self.route_label = QLabel()
+        self.route_label = QLabel("Waiting for live navigation route status")
         self.route_label.setWordWrap(True)
         route_layout.addWidget(self.route_label)
-        home_button = QPushButton("Set Home")
-        home_button.clicked.connect(lambda: self.node.send_command('SET_HOME'))
-        route_layout.addWidget(home_button)
+        self.home_button = QPushButton("Set Home")
+        self.home_button.clicked.connect(lambda: self.node.send_command('SET_HOME'))
+        self.home_button.setEnabled(False)
+        route_layout.addWidget(self.home_button)
         self.return_button = QPushButton("Return Home")
         self.return_button.clicked.connect(lambda: self.node.send_command('RETURN_HOME'))
         route_layout.addWidget(self.return_button)
-        self.route_group.hide()
+        self.return_button.setEnabled(False)
         right_layout.addWidget(self.route_group)
 
         main_layout.addLayout(right_layout, stretch=1)
@@ -317,9 +318,10 @@ class BasestationGUI(QMainWindow):
         connected = time.monotonic() - last_command_time < 1.0
         self.status_label.setText(mission_status if connected else 'Robot commands unavailable')
         route_connected = time.monotonic() - last_route_time < 2.0
-        self.route_group.setVisible(route_connected)
-        self.route_label.setText(route_status)
-        self.return_button.setEnabled(connected and mission_status == 'NAV2')
+        self.route_label.setText(route_status if route_connected
+                                 else "Waiting for live navigation route status")
+        self.home_button.setEnabled(route_connected)
+        self.return_button.setEnabled(route_connected and connected and mission_status == 'NAV2')
         if not connected:
             linear_speed = 0.0
             angular_speed = 0.0
