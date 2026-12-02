@@ -12,11 +12,11 @@ TURN_REQUEST_PER_RAD_PER_SEC = 0.2 / ((math.pi / 2.0) / 1.92)
 
 # Initial floor-test settings for track breakaway, in Nav2 command units.
 NAV2_MIN_FORWARD = 0.08
-NAV2_MIN_PIVOT = 0.35
+NAV2_MIN_PIVOT = 0.40
 FORWARD_REQUEST_SCALE = 1.05
 TURN_REQUEST_SCALE = 1.12
 # Match the physical-unit limits in config/nav2.yaml.
-NAV2_MAX_FORWARD = 0.2178
+NAV2_MAX_FORWARD = 0.23958
 NAV2_MAX_REVERSE = 0.10
 NAV2_MAX_YAW_RATE = 0.4598
 
