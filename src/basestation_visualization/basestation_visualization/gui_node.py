@@ -202,6 +202,11 @@ class BasestationNode(Node):
             self.imu = msg
             self.last_imu_time = time.monotonic()
 
+    def toggle_docking(self):
+        with self.state_lock:
+            docking = self.mission_status == 'DOCK'
+        self.send_command('ESTOP' if docking else 'DOCK')
+
     def send_command(self, cmd):
         msg = String()
         msg.data = cmd
@@ -258,6 +263,10 @@ class BasestationGUI(QMainWindow):
         self.start_btn.setStyleSheet("background-color: #28a745; color: white; font-weight: bold; font-size: 16px; height: 50px;")
         self.start_btn.clicked.connect(lambda: self.node.send_command('NAV2'))
         
+        self.dock_btn = QPushButton("Start Auto Dock")
+        self.dock_btn.setEnabled(False)
+        self.dock_btn.clicked.connect(self.node.toggle_docking)
+
         self.estop_btn = QPushButton("E-STOP")
         self.estop_btn.setStyleSheet("background-color: #dc3545; color: white; font-weight: bold; font-size: 20px; height: 60px;")
         self.estop_btn.clicked.connect(lambda: self.node.send_command('ESTOP'))
@@ -269,6 +278,7 @@ class BasestationGUI(QMainWindow):
         control_inner.addWidget(self.status_label)
         control_inner.addWidget(self.manual_btn)
         control_inner.addWidget(self.start_btn)
+        control_inner.addWidget(self.dock_btn)
         control_inner.addWidget(self.estop_btn)
         control_group.setLayout(control_inner)
         right_layout.addWidget(control_group)
@@ -316,6 +326,8 @@ class BasestationGUI(QMainWindow):
 
         connected = time.monotonic() - last_command_time < 1.0
         self.status_label.setText(mission_status if connected else 'Robot commands unavailable')
+        self.dock_btn.setEnabled(connected)
+        self.dock_btn.setText("Stop Auto Dock" if mission_status == 'DOCK' else "Start Auto Dock")
         route_connected = time.monotonic() - last_route_time < 2.0
         self.route_group.setVisible(route_connected)
         self.route_label.setText(route_status)

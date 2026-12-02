@@ -34,6 +34,7 @@ setup(
             'controller_node = motor_driver.controller_node:main',
             'command_router = motor_driver.command_router:main',
             'waypoint_return = motor_driver.waypoint_return:main',
+            'auto_dock = motor_driver.auto_dock:main',
             'perception = motor_driver.perception:main',
         ],
     },

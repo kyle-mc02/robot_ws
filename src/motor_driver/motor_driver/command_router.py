@@ -55,10 +55,11 @@ class CommandRouter(Node):
         self.create_subscription(String, '/mission_control', self.select, 10)
         self.create_subscription(Twist, '/cmd_vel_teleop', lambda m: self.accept(m, 'MANUAL'), 10)
         self.create_subscription(Twist, '/navigation/cmd_vel', lambda m: self.accept(m, 'NAV2'), 10)
+        self.create_subscription(Twist, '/docking/cmd_vel', lambda m: self.accept(m, 'DOCK'), 10)
         self.create_timer(.05, self.tick)
 
     def select(self, msg):
-        if msg.data in ('MANUAL', 'NAV2', 'ESTOP'):
+        if msg.data in ('MANUAL', 'NAV2', 'DOCK', 'ESTOP'):
             self.mode = msg.data
             self.command = Twist()
             self.received = float('-inf')
@@ -66,7 +67,7 @@ class CommandRouter(Node):
 
     def accept(self, msg, mode):
         if self.mode == mode:
-            self.command = nav2_driver_command(msg) if mode == 'NAV2' else msg
+            self.command = nav2_driver_command(msg) if mode in ('NAV2', 'DOCK') else msg
             self.received = time.monotonic()
 
     def tick(self):
