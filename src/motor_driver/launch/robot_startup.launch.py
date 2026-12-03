@@ -2,7 +2,9 @@ import os
 import yaml
 from launch import LaunchDescription
 from launch_ros.actions import Node
-from launch.actions import IncludeLaunchDescription, RegisterEventHandler, EmitEvent
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, EmitEvent
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -26,7 +28,10 @@ def generate_launch_description():
     realsense_share_dir = get_package_share_directory('realsense2_camera')
     realsense_launch_file = os.path.join(realsense_share_dir, 'launch', 'rs_launch.py')
 
+    docking_enabled = LaunchConfiguration('enable_docking')
     return LaunchDescription([
+        DeclareLaunchArgument('enable_docking', default_value='true',
+                              choices=['true', 'false']),
         # Motor Driver Node
         Node(
             package='motor_driver',
@@ -50,8 +55,10 @@ def generate_launch_description():
             output='screen'
         ),
 
-        # Disabled during SLAM testing.
-        # Node(package='motor_driver', executable='perception', name='perception', output='screen'),
+        Node(package='motor_driver', executable='perception', output='screen',
+             condition=IfCondition(docking_enabled)),
+        Node(package='motor_driver', executable='auto_dock', output='screen',
+             condition=IfCondition(docking_enabled)),
 
         # RealSense D435i Camera
         IncludeLaunchDescription(
