@@ -3,45 +3,39 @@ import math
 import time
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 from std_msgs.msg import String
+
+from .auto_dock import DOCK_REVERSE_SPEED
 
 # Estimated from measured timed-course segments. These gains are open loop.
 FORWARD_REQUEST_PER_MPS = 0.05 / (3.0 / 6.9)
 TURN_REQUEST_PER_RAD_PER_SEC = 0.2 / ((math.pi / 2.0) / 1.92)
 
-# Initial floor-test settings for track breakaway, in Nav2 command units.
-NAV2_MIN_FORWARD = 0.08
-NAV2_MIN_PIVOT = 0.40
-FORWARD_REQUEST_SCALE = 1.05
-TURN_REQUEST_SCALE = 1.12
-# Match the physical-unit limits in config/nav2.yaml.
+# Preserve the existing Nav2 command limits. These limits are body velocities.
 NAV2_MAX_FORWARD = 0.23958
 NAV2_MAX_REVERSE = 0.10
 NAV2_MAX_YAW_RATE = 0.4598
 
+# Bound the nominal track request sent to the driver. These correspond to
+# approximately 122 PWM per side in autonomy.
+AUTONOMOUS_TRACK_LIMIT = 0.038
+ODOM_TIMEOUT = 0.3
 
-def nav2_driver_command(command):
-    velocity = command.linear.x
-    yaw_rate = command.angular.z
-    output = Twist()
-    if not math.isfinite(velocity) or not math.isfinite(yaw_rate):
-        return output
 
-    linear_limit = NAV2_MAX_FORWARD if velocity >= 0.0 else NAV2_MAX_REVERSE
-    scale = max(1.0, abs(velocity) / linear_limit, abs(yaw_rate) / NAV2_MAX_YAW_RATE)
-    velocity /= scale
-    yaw_rate /= scale
-    if velocity > 0.0:
-        velocity = max(velocity, NAV2_MIN_FORWARD)
-    elif velocity == 0.0 and yaw_rate != 0.0:
-        # Apply the breakaway floor only when spinning in place.
-        yaw_rate = math.copysign(max(abs(yaw_rate), NAV2_MIN_PIVOT), yaw_rate)
-
-    forward_scale = FORWARD_REQUEST_SCALE if velocity > 0.0 else 1.0
-    output.linear.x = velocity * FORWARD_REQUEST_PER_MPS * forward_scale
-    output.angular.z = yaw_rate * TURN_REQUEST_PER_RAD_PER_SEC * TURN_REQUEST_SCALE
-    return output
+def bounded_request(target, measured, gain, correction, limit, dt):
+    if target == 0.0:
+        return 0.0, 0.0
+    direction = math.copysign(1.0, target)
+    error = direction * (target - measured)
+    correction = max(-limit, min(limit, correction + gain * error * dt))
+    request = gain * (abs(target) + 0.5 * error) + correction
+    if direction * measured > 1.5 * abs(target):
+        request = 0.0
+        correction = min(0.0, correction)
+    return direction * max(0.0, min(limit, request)), correction
 
 
 class CommandRouter(Node):
@@ -50,30 +44,112 @@ class CommandRouter(Node):
         self.mode = 'ESTOP'
         self.command = Twist()
         self.received = float('-inf')
+        self.odom_received = float('-inf')
+        self.odom_stamp = None
+        self.reset_feedback()
         self.pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.status = self.create_publisher(String, '/mission_control', 10)
         self.create_subscription(String, '/mission_control', self.select, 10)
         self.create_subscription(Twist, '/cmd_vel_teleop', lambda m: self.accept(m, 'MANUAL'), 10)
         self.create_subscription(Twist, '/navigation/cmd_vel', lambda m: self.accept(m, 'NAV2'), 10)
         self.create_subscription(Twist, '/docking/cmd_vel', lambda m: self.accept(m, 'DOCK'), 10)
+        self.create_subscription(Odometry, '/odom', self.update_odometry, qos_profile_sensor_data)
         self.create_timer(.05, self.tick)
+
+    def reset_feedback(self):
+        self.correction = (0.0, 0.0)
+        self.directions = (0, 0)
+        self.output = Twist()
+        self.processed_stamp = None
+
+    def update_odometry(self, msg):
+        stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+        twist = msg.twist.twist
+        valid = (
+            msg.header.frame_id == 'odom'
+            and msg.child_frame_id == 'base_link'
+            and all(math.isfinite(value) for value in (twist.linear.x, twist.angular.z))
+        )
+        if not valid:
+            self.odom_received = float('-inf')
+            return
+        if self.odom_stamp is not None and stamp <= self.odom_stamp:
+            if time.monotonic() - self.odom_received < ODOM_TIMEOUT:
+                return
+            if stamp == self.odom_stamp:
+                return
+            self.reset_feedback()
+        self.odom_dt = min(0.15, max(0.0, (stamp - self.odom_stamp) / 1e9)) if self.odom_stamp is not None else 0.0
+        self.odom_stamp = stamp
+        self.odom_received = time.monotonic()
+        self.measured = (twist.linear.x, twist.angular.z)
 
     def select(self, msg):
         if msg.data in ('MANUAL', 'NAV2', 'DOCK', 'ESTOP'):
             self.mode = msg.data
             self.command = Twist()
             self.received = float('-inf')
+            self.reset_feedback()
             self.pub.publish(Twist())
 
     def accept(self, msg, mode):
         if self.mode == mode:
-            self.command = nav2_driver_command(msg) if mode in ('NAV2', 'DOCK') else msg
+            self.command = msg
             self.received = time.monotonic()
 
+    def track_velocity(self):
+        velocity, yaw_rate = self.command.linear.x, self.command.angular.z
+        if not all(math.isfinite(value) for value in (velocity, yaw_rate)):
+            self.reset_feedback()
+            return self.output
+
+        limit = AUTONOMOUS_TRACK_LIMIT
+        reverse = abs(DOCK_REVERSE_SPEED) if self.mode == 'DOCK' else NAV2_MAX_REVERSE
+        linear_limit = NAV2_MAX_FORWARD if velocity >= 0.0 else reverse
+        scale = max(1.0, abs(velocity) / linear_limit, abs(yaw_rate) / NAV2_MAX_YAW_RATE)
+        velocity /= scale
+        yaw_rate /= scale
+
+        directions = tuple((value > 0.0) - (value < 0.0) for value in (velocity, yaw_rate))
+        if directions != self.directions:
+            self.reset_feedback()
+            self.directions = directions
+        if self.odom_stamp == self.processed_stamp:
+            return self.output
+
+        forward, forward_correction = bounded_request(
+            velocity, self.measured[0], FORWARD_REQUEST_PER_MPS,
+            self.correction[0], limit, self.odom_dt,
+        )
+        turn, turn_correction = bounded_request(
+            yaw_rate, self.measured[1], TURN_REQUEST_PER_RAD_PER_SEC,
+            self.correction[1], limit / 0.22, self.odom_dt,
+        )
+        # Limit both tracks together to preserve the requested curvature.
+        scale = max(1.0, (abs(forward) + 0.22 * abs(turn)) / limit)
+        if scale > 1.0:
+            forward_correction = min(forward_correction, self.correction[0])
+            turn_correction = min(turn_correction, self.correction[1])
+        self.correction = (forward_correction, turn_correction)
+        self.output.linear.x = forward / scale
+        self.output.angular.z = turn / scale
+        self.processed_stamp = self.odom_stamp
+        return self.output
+
     def tick(self):
-        fresh = time.monotonic() - self.received < .3
-        self.pub.publish(self.command if fresh and self.mode != 'ESTOP' else Twist())
+        now = time.monotonic()
+        if self.mode == 'ESTOP' or now - self.received >= 0.3:
+            self.reset_feedback()
+            self.pub.publish(Twist())
+        elif self.mode == 'MANUAL':
+            self.pub.publish(self.command)
+        elif now - self.odom_received >= ODOM_TIMEOUT:
+            self.reset_feedback()
+            self.pub.publish(Twist())
+        else:
+            self.pub.publish(self.track_velocity())
         self.status.publish(String(data='STATE:' + self.mode))
+
 
 def main(args=None):
     rclpy.init(args=args)

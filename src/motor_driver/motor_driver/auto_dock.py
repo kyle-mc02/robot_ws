@@ -11,6 +11,11 @@ from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String
 
 
+DOCK_FORWARD_SPEED = 0.12
+DOCK_REVERSE_SPEED = -0.13
+DOCK_TURN_SPEED = 0.44
+
+
 class AutoDock(Node):
     def __init__(self):
         super().__init__('auto_dock')
@@ -86,9 +91,9 @@ class AutoDock(Node):
                     return
                 if x > 0.0:
                     if abs(y) > 0.05:
-                        command.angular.z = math.copysign(0.35, y)
+                        command.angular.z = math.copysign(DOCK_TURN_SPEED, y)
                     else:
-                        command.linear.x = 0.08
+                        command.linear.x = DOCK_FORWARD_SPEED
         elif self.phase == 'pause':
             if now - self.phase_time >= 0.5:
                 self.enter('reverse')
@@ -101,19 +106,19 @@ class AutoDock(Node):
                 if travel <= -1.0:
                     self.enter('turn')
                     return
-                command.linear.x = -0.10
+                command.linear.x = DOCK_REVERSE_SPEED
             elif self.phase == 'turn':
                 delta = yaw - start_yaw
                 angle = math.atan2(math.sin(delta), math.cos(delta))
                 if abs(angle) >= math.pi - math.radians(3):
                     self.enter('forward')
                     return
-                command.angular.z = 0.35
+                command.angular.z = DOCK_TURN_SPEED
             else:
                 if travel >= 1.0:
                     self.finish('Docking return complete')
                     return
-                command.linear.x = 0.08
+                command.linear.x = DOCK_FORWARD_SPEED
         self.cmd_pub.publish(command)
 
 
