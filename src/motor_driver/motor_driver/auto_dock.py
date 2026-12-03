@@ -76,11 +76,13 @@ class AutoDock(Node):
         if now - self.phase_time > 45.0:
             self.finish(f'Docking timed out during {self.phase}')
             return
-        if now - self.odom_time > 0.5:
-            if self.phase != 'approach':
-                self.finish('Docking stopped: odometry lost')
-                return
-        elif self.phase == 'approach':
+        if now - max(self.odom_time, self.phase_time) >= 1.25:
+            self.finish(f'Docking stopped: odometry lost during {self.phase}')
+            return
+        if now - self.odom_time >= 0.75:
+            self.cmd_pub.publish(command)
+            return
+        if self.phase == 'approach':
             if self.target and now - self.target_time < 0.5:
                 x, y = self.target
                 if 0.0 < x <= self.front_offset + 0.10:

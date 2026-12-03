@@ -22,7 +22,8 @@ NAV2_MAX_YAW_RATE = 0.4598
 # Bound the nominal track request sent to the driver. These correspond to
 # approximately 122 PWM per side in autonomy.
 AUTONOMOUS_TRACK_LIMIT = 0.038
-ODOM_TIMEOUT = 0.3
+ODOM_FRESHNESS = 0.3
+ODOM_TIMEOUT = 0.75
 
 
 def bounded_request(target, measured, gain, correction, limit, dt):
@@ -97,7 +98,7 @@ class CommandRouter(Node):
             self.command = msg
             self.received = time.monotonic()
 
-    def track_velocity(self):
+    def track_velocity(self, odom_fresh):
         velocity, yaw_rate = self.command.linear.x, self.command.angular.z
         if not all(math.isfinite(value) for value in (velocity, yaw_rate)):
             self.reset_feedback()
@@ -114,7 +115,7 @@ class CommandRouter(Node):
         if directions != self.directions:
             self.reset_feedback()
             self.directions = directions
-        if self.odom_stamp == self.processed_stamp:
+        if not odom_fresh or self.odom_stamp == self.processed_stamp:
             return self.output
 
         forward, forward_correction = bounded_request(
@@ -147,7 +148,7 @@ class CommandRouter(Node):
             self.reset_feedback()
             self.pub.publish(Twist())
         else:
-            self.pub.publish(self.track_velocity())
+            self.pub.publish(self.track_velocity(now - self.odom_received < ODOM_FRESHNESS))
         self.status.publish(String(data='STATE:' + self.mode))
 
 

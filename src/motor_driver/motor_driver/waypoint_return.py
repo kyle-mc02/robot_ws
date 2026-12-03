@@ -183,6 +183,16 @@ class WaypointReturn(Node):
         finally:
             self.active_goal = None
 
+    def outbound_heading_error(self, target):
+        current = self.current_pose()
+        if current is None:
+            return 'Goal heading unverified. Live-map pose unavailable'
+        delta = pose_yaw(target) - pose_yaw(current)
+        error = abs(math.atan2(math.sin(delta), math.cos(delta)))
+        if error > math.radians(5):
+            return f'Goal heading missed by {math.degrees(error):.1f} degrees'
+        return None
+
     async def execute_outbound(self, goal):
         self.message = 'Driving to outbound goal'
         self.outbound_goal = goal.request.pose
@@ -199,6 +209,11 @@ class WaypointReturn(Node):
                 goal.canceled()
                 self.message = 'Outbound goal canceled'
             elif status == GoalStatus.STATUS_SUCCEEDED and not self.stop_requested:
+                heading_error = self.outbound_heading_error(goal.request.pose)
+                if heading_error is not None:
+                    self.message = heading_error
+                    goal.abort()
+                    return result if result is not None else NavigateToPose.Result()
                 goal.succeed()
                 if self.home is not None:
                     self.history.append(deepcopy(goal.request.pose))
@@ -234,9 +249,12 @@ class WaypointReturn(Node):
         if self.return_poses == []:
             self.message = 'Return complete. Set Home for a new route'
             return
+        if not self.return_client.server_is_ready():
+            self.message = 'Return unavailable. Nav2 return action server is unavailable'
+            return
         current = self.current_pose()
-        if current is None or not self.return_client.server_is_ready():
-            self.message = 'Return needs a fresh map pose and active Nav2'
+        if current is None:
+            self.message = 'Return needs a fresh map-to-base_link transform'
             return
         if self.return_poses is None:
             self.return_poses = return_route(self.home, self.history, current)
@@ -296,15 +314,19 @@ class WaypointReturn(Node):
             self.operation = None
 
 
+def pose_yaw(pose):
+    q = pose.pose.orientation
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                      1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
 def turnaround_angle(current, target):
     """Commit to one turn direction when the first target is almost directly behind."""
     dx = target.pose.position.x - current.pose.position.x
     dy = target.pose.position.y - current.pose.position.y
     if math.hypot(dx, dy) <= 0.20:
         return 0.0
-    q = current.pose.orientation
-    yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
-                     1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+    yaw = pose_yaw(current)
     heading_error = math.atan2(dy, dx) - yaw
     turn = math.atan2(math.sin(heading_error), math.cos(heading_error))
     if abs(turn) < math.radians(165):
