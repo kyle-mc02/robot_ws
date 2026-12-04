@@ -4,7 +4,7 @@ import math
 import time
 
 import rclpy
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import PointStamped, Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -20,13 +20,11 @@ class AutoDock(Node):
     def __init__(self):
         super().__init__('auto_dock')
         self.declare_parameter('front_offset', 0.26)
-        self.declare_parameter('stop_clearance', 0.20)
-        self.stop_clearance = self.get_parameter('stop_clearance').value
         self.front_offset = self.get_parameter('front_offset').value
         self.cmd_pub = self.create_publisher(Twist, '/docking/cmd_vel', 10)
         self.mission_pub = self.create_publisher(String, '/mission_control', 10)
         self.create_subscription(String, '/mission_control', self.control_callback, 10)
-        self.create_subscription(PoseStamped, '/perception/dock_face', self.target_callback,
+        self.create_subscription(PointStamped, '/perception/point_base', self.target_callback,
                                  qos_profile_sensor_data)
         self.create_subscription(Odometry, '/odom', self.odom_callback, qos_profile_sensor_data)
         self.target = None
@@ -44,17 +42,10 @@ class AutoDock(Node):
             self.cmd_pub.publish(Twist())
 
     def target_callback(self, msg):
-        p, q = msg.pose.position, msg.pose.orientation
-        nx = 2 * (q.x * q.z + q.w * q.y)
-        ny = 2 * (q.y * q.z - q.w * q.x)
-        if msg.header.frame_id != 'base_link' or not all(
-            math.isfinite(value) for value in (p.x, p.y, nx, ny)
-        ) or abs(nx) < 0.5:
-            return
-        # Intersect the observed face plane with the robot centerline at face height.
-        clearance = p.x + ny * p.y / nx - self.front_offset
-        self.target = (clearance, p.y)
-        self.target_time = time.monotonic()
+        x, y = msg.point.x, msg.point.y
+        if msg.header.frame_id == 'base_link' and math.isfinite(x) and math.isfinite(y):
+            self.target = (x, y)
+            self.target_time = time.monotonic()
 
     def odom_callback(self, msg):
         if msg.header.frame_id != 'odom' or msg.child_frame_id != 'base_link':
@@ -92,21 +83,19 @@ class AutoDock(Node):
             self.cmd_pub.publish(command)
             return
         if self.phase == 'approach':
-            if now - max(self.target_time, self.phase_time) >= 1.25:
-                self.finish('Docking stopped: no fresh striped-face depth')
-                return
             if self.target and now - self.target_time < 0.5:
-                clearance, y = self.target
-                if clearance <= self.stop_clearance:
+                x, y = self.target
+                if 0.0 < x <= self.front_offset + 0.20:
                     if abs(y) <= 0.05:
                         self.enter('pause')
                     else:
                         self.finish('Docking stopped: lid too close to align')
                     return
-                if abs(y) > 0.05:
-                    command.angular.z = math.copysign(DOCK_TURN_SPEED, y)
-                else:
-                    command.linear.x = DOCK_FORWARD_SPEED
+                if x > 0.0:
+                    if abs(y) > 0.05:
+                        command.angular.z = math.copysign(DOCK_TURN_SPEED, y)
+                    else:
+                        command.linear.x = DOCK_FORWARD_SPEED
         elif self.phase == 'pause':
             if now - self.phase_time >= 0.5:
                 self.enter('reverse')
