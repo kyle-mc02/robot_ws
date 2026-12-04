@@ -41,7 +41,7 @@ def launch_setup(context):
             'OdomF2M/ScanSubtractRadius': '.10', 'Odom/ResetCountdown': '0'}
     params = {k: ParameterValue(v, value_type=str) for k, v in core.items()}
     params.update(frame_id='base_link', odom_frame_id='odom', publish_tf=True,
-                  wait_for_transform=.3, qos=2, expected_update_rate=10.,
+                  wait_for_transform=.3, qos=2, expected_update_rate=12.,
                   publish_null_when_lost=False)
     actions.extend([
         Node(package='rtabmap_odom', executable='icp_odometry', name='icp_odometry',

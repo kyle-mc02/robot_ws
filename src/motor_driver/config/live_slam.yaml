@@ -28,7 +28,7 @@ live_slam:
     RGBD/ProximityBySpace: 'true'
     RGBD/ProximityPathMaxNeighbors: '1'
     RGBD/CreateOccupancyGrid: 'true'
-    Rtabmap/DetectionRate: '1.0'
+    Rtabmap/DetectionRate: '0.5'
     RGBD/LinearUpdate: '0.10'
     RGBD/AngularUpdate: '0.10'
     Grid/Sensor: '0'
