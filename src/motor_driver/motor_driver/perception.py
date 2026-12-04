@@ -539,7 +539,7 @@ def candidate_plane(depth,detection,k,distortion,tolerance=.04):
     return fit_surface_plane(surface_samples(depth, detection, k, distortion), tolerance)
 
 
-def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=None,previous=None):
+def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=None,previous=None, horizontal=False):
     """Sparse fixed-size local search scored against depth AND visible RGB edges.
 
     Unlike the other branch's all-angle image correlations, project only a
@@ -561,7 +561,7 @@ def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=Non
     if measurement is not None:
         seeds.append((measurement['surface'],measurement['rotation'][:,0],True))
     else:
-        for axis in (ex,ey):
+        for axis in ((np.array([1., 0., 0.]),) if horizontal else (ex, ey)):
             down=np.cross(normal,ex)
             center=observed_xyz.mean(axis=0)
             # Use the measured top to initialize a bottom-clipped face.
@@ -569,7 +569,7 @@ def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=Non
                 top_xyz = intersect_plane(detection.top_edge, normal, plane_center, k, distortion)
                 if top_xyz is None:
                     continue
-                vertical=height if abs(axis@ex)>.9 else width
+                vertical=height if horizontal or abs(axis@ex)>.9 else width
                 center=top_xyz.mean(axis=0)+down*vertical/2
             seeds.append((center,axis,False))
     if previous is not None:
@@ -598,7 +598,10 @@ def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=Non
     local=np.vstack([interior,border])
     centers=[];rotations=[];priors=[]
     for center,axis,anchored in seeds:
-        axis=axis-normal*(axis@normal);axis/=np.linalg.norm(axis)
+        axis=axis-normal*(axis@normal)
+        length=np.linalg.norm(axis)
+        if length<1e-6:continue
+        axis/=length
         other=np.cross(normal,axis)
         center=center-normal*((center-plane_center)@normal)
         angles=(-3.,0.,3.) if anchored else (-12.,-6.,0.,6.,12.)
@@ -611,6 +614,7 @@ def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=Non
                     centers.append(center+rx*dx+ry*dy)
                     rotations.append(np.column_stack([rx,ry,normal]))
                     priors.append((dx/radius)**2+(dy/radius)**2+(degrees/12.)**2)
+    if not centers:return None
     centers=np.asarray(centers);rotations=np.asarray(rotations)
     xyz=centers[:,None,:]+local[None,:,0,None]*rotations[:,None,:,0]+local[None,:,1,None]*rotations[:,None,:,1]
     pixels=project_points(xyz.reshape(-1, 3), k, distortion).reshape(len(centers), -1, 2)
@@ -806,6 +810,7 @@ class Perception(Node):
             self.broadcaster.sendTransform(transform)
         self.point_camera_pub = self.create_publisher(PointStamped, '/perception/point_camera', qos_profile_sensor_data)
         self.point_base_pub = self.create_publisher(PointStamped, '/perception/point_base', qos_profile_sensor_data)
+        self.dock_face_pub = self.create_publisher(PoseStamped, '/perception/dock_face', qos_profile_sensor_data)
         self.pose_pub = self.create_publisher(PoseStamped, '/perception/box_pose', qos_profile_sensor_data)
         self.marker_pub = self.create_publisher(MarkerArray, '/perception/markers', qos_profile_sensor_data)
         self.debug_pub = self.create_publisher(CompressedImage, '/perception/debug/compressed', qos_profile_sensor_data)
@@ -950,21 +955,11 @@ class Perception(Node):
             if detection is None:
                 self.warn('No brown rectangular target found; check lighting and brown_hsv_low/high')
                 return
-            # Keep measured perspective edges as the anchor; the fixed-size depth
-            # fit can also recover a pose when four physical corners are unavailable.
-            measurement = estimate_target(bgr, depth, k, distortion, self.dimensions,
-                                     self.values['brown_hsv_low'], self.values['brown_hsv_high'],
-                                     self.values['min_contour_area'], self.values['depth_tolerance'],
-                                     self.values['max_reprojection_error'], detection=detection)
-            if not hasattr(self,'tracker'):
-                self.tracker=PoseTracker()
-            stamp=Perception.stamp_seconds(rgb.header)
-            previous=self.tracker.result if self.tracker.stamp is not None and 0<stamp-self.tracker.stamp<1 else None
-            result=fixed_face_fit(bgr,depth,k,distortion,self.dimensions,detection,
-                                  measurement=measurement,previous=previous)
-            if result is None and measurement is not None:
-                result=pose_geometry(measurement['center'],measurement['rotation'],self.dimensions,k,distortion,
-                                     pose_source=measurement.get('pose_source','measured_edges'))
+            # The dock presents one broad face with its width horizontal.
+            stamp = self.stamp_seconds(rgb.header)
+            previous = self.tracker.result if self.tracker.stamp is not None and 0 < stamp - self.tracker.stamp < 0.5 else None
+            result = fit_visible_face(bgr, depth, k, distortion, self.dimensions,
+                                      detection, previous=previous, horizontal=True)
             appearance=getattr(detection,'appearance',None)
             if result is not None and appearance is not None:
                 brown_mask,dark_mask,scale=appearance
@@ -1004,6 +999,14 @@ class Perception(Node):
             camera_pose.pose.orientation.x, camera_pose.pose.orientation.y, camera_pose.pose.orientation.z, camera_pose.pose.orientation.w = map(float, q)
             pose.pose = do_transform_pose(camera_pose.pose, transform)
             self.pose_pub.publish(pose)
+            # Use the fresh depth plane for clearance, and the fitted face for aim.
+            _, normal, plane_center = candidate_plane(depth, detection, k, distortion)
+            surface = result['surface'] - normal * ((result['surface'] - plane_center) @ normal)
+            camera_pose.pose.position.x, camera_pose.pose.position.y, camera_pose.pose.position.z = map(float, surface)
+            camera_pose.pose.orientation.x, camera_pose.pose.orientation.y, camera_pose.pose.orientation.z, camera_pose.pose.orientation.w = map(
+                float, quaternion_from_matrix(face_rotation(result['rotation'][:, 0], normal)))
+            self.dock_face_pub.publish(PoseStamped(
+                header=base_point.header, pose=do_transform_pose(camera_pose.pose, transform)))
             self.publish_markers(base_point, pose, rgb.header, result['corners_camera'], result['center'])
         except (ValueError, CvBridgeError, cv2.error) as error:
             self.warn(str(error))
