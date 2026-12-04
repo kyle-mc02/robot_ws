@@ -14,6 +14,10 @@ from std_msgs.msg import String
 DOCK_FORWARD_SPEED = 0.12
 DOCK_REVERSE_SPEED = -0.13
 DOCK_TURN_SPEED = 0.44
+APPROACH_TURN_LIMIT = 0.22
+ALIGN_ENTER = math.radians(8)
+ALIGN_EXIT = math.radians(3)
+MIN_ALIGN_CLEARANCE = 0.35
 
 
 class AutoDock(Node):
@@ -60,6 +64,7 @@ class AutoDock(Node):
         self.phase = phase
         self.phase_time = time.monotonic()
         self.origin = self.odom
+        self.approach_aligned = False
         self.cmd_pub.publish(Twist())
 
     def finish(self, reason):
@@ -85,17 +90,38 @@ class AutoDock(Node):
         if self.phase == 'approach':
             if self.target and now - self.target_time < 0.5:
                 x, y = self.target
-                if 0.0 < x <= self.front_offset + 0.20:
-                    if abs(y) <= 0.05:
+                clearance = x - self.front_offset
+                if x <= 0.0:
+                    self.finish('Docking stopped: target is behind the robot')
+                    return
+                if clearance <= 0.20:
+                    if self.approach_aligned and abs(y) <= 0.05:
                         self.enter('pause')
                     else:
-                        self.finish('Docking stopped: lid too close to align')
+                        self.finish('Docking stopped: too close to align')
                     return
-                if x > 0.0:
-                    if abs(y) > 0.05:
-                        command.angular.z = math.copysign(DOCK_TURN_SPEED, y)
-                    else:
-                        command.linear.x = DOCK_FORWARD_SPEED
+
+                bearing = math.atan2(y, x)
+                if abs(bearing) >= ALIGN_ENTER:
+                    self.approach_aligned = False
+                elif abs(bearing) <= ALIGN_EXIT:
+                    self.approach_aligned = True
+
+                if clearance <= MIN_ALIGN_CLEARANCE and abs(y) > 0.05:
+                    self.finish("Docking stopped: target off center in final approach")
+                    return
+                if not self.approach_aligned:
+                    if clearance <= MIN_ALIGN_CLEARANCE:
+                        self.finish('Docking stopped: realign from farther back')
+                        return
+                    command.angular.z = max(-APPROACH_TURN_LIMIT, min(APPROACH_TURN_LIMIT, bearing))
+                else:
+                    command.linear.x = min(DOCK_FORWARD_SPEED, max(0.06, 0.4 * clearance))
+                    # Taper steering toward zero on the final straight approach.
+                    steering_scale = max(0.0, min(1.0, (clearance - MIN_ALIGN_CLEARANCE) / 0.25))
+                    command.angular.z = steering_scale * bearing
+            else:
+                self.approach_aligned = False
         elif self.phase == 'pause':
             if now - self.phase_time >= 0.5:
                 self.enter('reverse')
