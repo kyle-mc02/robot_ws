@@ -215,7 +215,7 @@ def interior_support(corners, brown, dark, foreground=None):
     bad=(visible&~matches).astype(np.uint8)
     count,_,stats,_=cv2.connectedComponentsWithStats(bad,8)
     largest=float(stats[1:,cv2.CC_STAT_AREA].max()/visible.sum()) if count>1 else 0.
-    if coverage<.82 or brown_fraction<.18 or largest>.18:return None
+    if coverage<.55 or brown_fraction<.55 or largest>.35:return None
     return dict(score=coverage-.8*largest,
                 coverage=coverage,largest_gap=largest)
 
@@ -236,11 +236,7 @@ def detect_face(bgr, hsv_low, hsv_high, minimum_area, warn=None, depth=None, sea
         brown[~foreground]=0
     mask = cv2.morphologyEx(brown, cv2.MORPH_OPEN, np.ones((3,3),np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5,5),np.uint8))
-    # Dark pixels must be close to brown evidence. An attached sleeve must
-    # not turn into an unlimited extension of the black border.
-    nearby=cv2.dilate(brown,np.ones((31,31),np.uint8))>0
-    dark=((hsv[:,:,2]<105)&nearby).astype(np.uint8)*255
-    if foreground is not None:dark[~foreground]=0
+    dark = np.zeros_like(brown)  # Dock acquisition uses brown appearance only.
     best_detection=None;best_score=-float('inf')
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     ranked = ((cv2.contourArea(c), i) for i, c in enumerate(contours))
@@ -635,7 +631,7 @@ def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=Non
             samples[:,0]=np.clip(samples[:,0],0,brown_mask.shape[1]-1)
             samples[:,1]=np.clip(samples[:,1],0,brown_mask.shape[0]-1)
             color_good=(brown_mask[samples[:,1],samples[:,0]]>0)|(dark_mask[samples[:,1],samples[:,0]]>0)
-            if (color_good&good).mean()<.75:continue
+            if (color_good&good).mean()<.55:continue
             appearance_error=2*(1-color_good.mean())
         projected=(uv[len(interior):]-[x0,y0])*scale
         edge_visible=visible[len(interior):]&(projected[:,0]>=0)&(projected[:,0]<distances.shape[1]-1)&(projected[:,1]>=0)&(projected[:,1]<distances.shape[0]-1)
@@ -805,6 +801,8 @@ class Perception(Node):
             q.x, q.y, q.z, q.w = sr*cp*cy-cr*sp*sy, cr*sp*cy+sr*cp*sy, cr*cp*sy-sr*sp*cy, cr*cp*cy+sr*sp*sy
             self.broadcaster.sendTransform(transform)
         self.point_camera_pub = self.create_publisher(PointStamped, '/perception/point_camera', qos_profile_sensor_data)
+        self.depth_base_pub = self.create_publisher(PointStamped, '/perception/dock_depth', qos_profile_sensor_data)
+        self.dock_depth_anchor = None
         self.point_base_pub = self.create_publisher(PointStamped, '/perception/point_base', qos_profile_sensor_data)
         self.pose_pub = self.create_publisher(PoseStamped, '/perception/box_pose', qos_profile_sensor_data)
         self.marker_pub = self.create_publisher(MarkerArray, '/perception/markers', qos_profile_sensor_data)
@@ -828,6 +826,44 @@ class Perception(Node):
 
     def depth_callback(self, depth):
         self.latest_depth = depth
+        if self.dock_depth_anchor is None or self.camera_info is None:
+            return
+        try:
+            image = depth_in_meters(self.bridge.imgmsg_to_cv2(depth, 'passthrough'), depth.encoding)
+            self.publish_dock_depth(image, depth.header, self.camera_info)
+        except (ValueError, CvBridgeError, cv2.error) as error:
+            self.warn(str(error))
+
+    def publish_dock_depth(self, depth, header, info):
+        if self.dock_depth_anchor is None or info is None or info.header.frame_id != header.frame_id:
+            return
+        pixel, anchor_z, anchor_stamp = self.dock_depth_anchor
+        age = self.stamp_seconds(header) - anchor_stamp
+        if not 0.0 < age < 6.0:
+            return
+        u, v = np.rint(pixel).astype(int)
+        if not (8 <= v < depth.shape[0] - 8 and 8 <= u < depth.shape[1] - 8):
+            return
+        patch = depth[v-8:v+9, u-8:u+9]
+        valid = patch[np.isfinite(patch) & (patch > 0.10)]
+        if valid.size < patch.size * 0.6:
+            return
+        z = float(np.median(valid))
+        if not anchor_z - 0.24 <= z <= anchor_z + 0.06:
+            return
+        if np.median(np.abs(valid - z)) > 0.025:
+            return
+        camera = np.asarray(info.k, np.float64).reshape(3, 3)
+        if not np.isfinite(camera).all() or min(camera[0, 0], camera[1, 1]) <= 0:
+            return
+        xyz = deproject(pixel, z, camera, np.asarray(info.d, np.float64))
+        try:
+            transform = self.buffer.lookup_transform(
+                self.values['base_frame'], header.frame_id, Time.from_msg(header.stamp))
+        except TransformException:
+            return
+        point = PointStamped(header=header, point=Point(x=float(xyz[0]), y=float(xyz[1]), z=float(xyz[2])))
+        self.depth_base_pub.publish(do_transform_point(point, transform))
 
     def process_latest(self):
         rgb, self.latest_rgb = self.latest_rgb, None
@@ -997,6 +1033,8 @@ class Perception(Node):
             base_point = do_transform_point(point, transform)
             base_point.header.stamp = rgb.header.stamp
             self.point_base_pub.publish(base_point)
+            if 0.0 < base_point.point.x <= 0.70:
+                self.dock_depth_anchor = (result['pixel'], result['surface'][2], stamp)
             pose = PoseStamped(header=base_point.header)
             camera_pose = PoseStamped()
             camera_pose.pose.position.x, camera_pose.pose.position.y, camera_pose.pose.position.z = map(float, result['center'])

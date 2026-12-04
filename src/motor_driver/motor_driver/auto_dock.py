@@ -31,6 +31,9 @@ class AutoDock(Node):
         self.create_subscription(PointStamped, '/perception/point_base', self.target_callback,
                                  qos_profile_sensor_data)
         self.create_subscription(Odometry, '/odom', self.odom_callback, qos_profile_sensor_data)
+        self.create_subscription(PointStamped, '/perception/dock_depth', self.depth_callback,
+                                 qos_profile_sensor_data)
+        self.depth = None
         self.target = None
         self.odom = None
         self.target_time = self.odom_time = float('-inf')
@@ -50,6 +53,12 @@ class AutoDock(Node):
         if msg.header.frame_id == 'base_link' and math.isfinite(x) and math.isfinite(y):
             self.target = (x, y)
             self.target_time = time.monotonic()
+
+    def depth_callback(self, msg):
+        stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        if msg.header.frame_id == 'base_link' and 0.0 <= age < 0.35 and math.isfinite(msg.point.x):
+            self.depth = (msg.point.x, time.monotonic() - age)
 
     def odom_callback(self, msg):
         if msg.header.frame_id != 'odom' or msg.child_frame_id != 'base_link':
@@ -94,19 +103,16 @@ class AutoDock(Node):
                 if x <= 0.0:
                     self.finish('Docking stopped: target is behind the robot')
                     return
-                if clearance <= 0.20:
-                    if self.approach_aligned and abs(y) <= 0.05:
-                        self.enter('pause')
-                    else:
-                        self.finish('Docking stopped: too close to align')
-                    return
-
                 bearing = math.atan2(y, x)
                 if abs(bearing) >= ALIGN_ENTER:
                     self.approach_aligned = False
                 elif abs(bearing) <= ALIGN_EXIT:
                     self.approach_aligned = True
 
+                if clearance <= MIN_ALIGN_CLEARANCE and self.approach_aligned and abs(y) <= 0.05:
+                    if self.depth and now - self.depth[1] < 0.25 and abs(self.depth[0] - x) <= 0.08:
+                        self.enter('final_approach')
+                    return
                 if clearance <= MIN_ALIGN_CLEARANCE and abs(y) > 0.05:
                     self.finish("Docking stopped: target off center in final approach")
                     return
@@ -122,6 +128,19 @@ class AutoDock(Node):
                     command.angular.z = steering_scale * bearing
             else:
                 self.approach_aligned = False
+        elif self.phase == 'final_approach':
+            if self.depth and now - self.depth[1] < 0.25:
+                clearance = self.depth[0] - self.front_offset
+                if clearance <= 0.20:
+                    self.enter('pause')
+                    return
+                if clearance > MIN_ALIGN_CLEARANCE + 0.08:
+                    self.finish('Docking stopped: final depth moved outside the approach window')
+                    return
+                command.linear.x = 0.06
+            elif now - max(self.phase_time, self.depth[1] if self.depth else 0.0) >= 1.0:
+                self.finish('Docking stopped: final depth lost')
+                return
         elif self.phase == 'pause':
             if now - self.phase_time >= 0.5:
                 self.enter('reverse')
