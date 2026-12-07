@@ -15,9 +15,10 @@ FORWARD_REQUEST_PER_MPS = 0.05 / (3.0 / 6.9)
 TURN_REQUEST_PER_RAD_PER_SEC = 0.2 / ((math.pi / 2.0) / 1.92)
 
 # Preserve the existing Nav2 command limits. These limits are body velocities.
-NAV2_MAX_FORWARD = 0.23958
+NAV2_MAX_FORWARD = 0.26
 NAV2_MAX_REVERSE = 0.10
 NAV2_MAX_YAW_RATE = 0.4598
+NAV2_PIVOT_START_REQUEST = 0.10
 
 # Bound the nominal track request sent to the driver. These correspond to
 # approximately 122 PWM per side in autonomy.
@@ -126,6 +127,10 @@ class CommandRouter(Node):
             yaw_rate, self.measured[1], TURN_REQUEST_PER_RAD_PER_SEC,
             self.correction[1], limit / 0.22, self.odom_dt,
         )
+        # Assist a stationary pivot until odometry shows the tracks have started.
+        if (self.mode == 'NAV2' and velocity == 0.0 and abs(yaw_rate) >= 0.05
+                and abs(self.measured[0]) < 0.02 and abs(self.measured[1]) < 0.02):
+            turn = math.copysign(max(abs(turn), NAV2_PIVOT_START_REQUEST), yaw_rate)
         # Limit both tracks together to preserve the requested curvature.
         scale = max(1.0, (abs(forward) + 0.22 * abs(turn)) / limit)
         if scale > 1.0:

@@ -24,6 +24,7 @@ MIN_ALIGN_CLEARANCE = 0.35
 SAVED_APPROACH_CLEARANCE = 0.75
 FINAL_ODOM_TIMEOUT = 0.60
 DOCK_STOP_CLEARANCE = 0.15
+TARGET_REACQUIRE_TIMEOUT = 12.0
 
 
 class AutoDock(Node):
@@ -53,6 +54,7 @@ class AutoDock(Node):
     def control_callback(self, msg):
         if msg.data == 'DOCK':
             self.target = self.saved_target = self.depth = None
+            self.target_time = float('-inf')
             self.enter('approach')
         elif msg.data in ('ESTOP', 'MANUAL', 'NAV2'):
             self.phase = 'idle'
@@ -162,7 +164,7 @@ class AutoDock(Node):
                     command.angular.z = steering_scale * bearing
             else:
                 self.approach_aligned = False
-                if now - max(self.phase_time, self.target_time) >= 1.25:
+                if now - max(self.phase_time, self.target_time) >= TARGET_REACQUIRE_TIMEOUT:
                     self.finish('Docking stopped: target lost before odometry handoff')
                     return
         elif self.phase == 'final_approach':
