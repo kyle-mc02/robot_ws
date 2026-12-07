@@ -634,6 +634,102 @@ def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=Non
                          score=score,coverage=coverage,edge_error=edge_error,pose_source=source)
 
 
+def estimate_dock_face(bgr, depth, k, distortion, dimensions, hsv_low, hsv_high, prior=None):
+    """Find the dock's brown face and validate its footprint against aligned depth."""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    brown = cv2.inRange(hsv, np.asarray(hsv_low, np.uint8), np.asarray(hsv_high, np.uint8))
+    # Split same-colored objects that touch in the image by their depth.
+    contours = []
+    valid_depth = (depth > 0.15) & (depth < 2.5)
+    for center_depth in np.arange(0.3, 2.5, 0.10):
+        mask = np.where(valid_depth & (np.abs(depth - center_depth) < 0.095), brown, 0)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((23, 23), np.uint8))
+        found, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours.extend(heapq.nlargest(3, found, key=cv2.contourArea))
+    best = None
+    for contour in heapq.nlargest(20, contours, key=cv2.contourArea):
+        area = cv2.contourArea(contour)
+        if area < 350:
+            continue
+        rect = cv2.minAreaRect(contour)
+        if area < 0.72 * rect[1][0] * rect[1][1] or min(rect[1]) < 12:
+            continue
+        corners = ordered_corners(cv2.boxPoints(rect))
+        h, w = depth.shape
+        if np.any(corners < 2) or np.any(corners[:, 0] >= w-2) or np.any(corners[:, 1] >= h-2):
+            continue
+        center = corners.mean(axis=0)
+        # Sample only the central face; edge depth can contain background returns.
+        grid = np.linspace(-0.32, 0.32, 13)
+        u, v = np.meshgrid(grid, grid)
+        pixels = center + u.ravel()[:, None]*(corners[1]-corners[0]) + v.ravel()[:, None]*(corners[3]-corners[0])
+        px, py = np.rint(pixels).astype(int).T
+        ranges = depth[py, px]
+        valid = np.isfinite(ranges) & (ranges > 0.15) & (ranges < 3.0)
+        if np.count_nonzero(valid) < 60 or np.count_nonzero(brown[py, px]) < 90:
+            continue
+        ranges = ranges[valid]
+        samples = pixel_rays(pixels[valid], k, distortion) * ranges[:, None]
+        plane = fit_surface_plane(samples, 0.025)
+        if plane is None:
+            continue
+        inliers, normal, plane_center = plane
+        if len(inliers) < 0.65 * len(ranges) or abs(normal[2]) < 0.8:
+            continue
+        xyz = intersect_plane(corners, normal, plane_center, k, distortion)
+        if xyz is None:
+            continue
+        width_axis = (xyz[1]-xyz[0]+xyz[2]-xyz[3])/2
+        height_axis = (xyz[3]-xyz[0]+xyz[2]-xyz[1])/2
+        measured = np.array([np.linalg.norm(width_axis), np.linalg.norm(height_axis)])
+        error = np.abs(measured / dimensions[:2] - 1)
+        if np.any(error > 0.32):
+            continue
+        if normal[2] < 0:
+            normal = -normal
+        rotation = face_rotation(width_axis, normal)
+        surface = xyz.mean(axis=0)
+        displacement = 0.0 if prior is None else float(np.linalg.norm(surface - prior))
+        if displacement > 0.15:
+            continue
+        score = float(error.sum() + 1 - len(inliers)/len(ranges) + 4.0 * displacement)
+        if best is None or score < best[0]:
+            best = score, pose_geometry(surface + normal * dimensions[2]/2,
+                                        rotation, dimensions, k, distortion, pose_source='brown_depth_face')
+    return None if best is None else best[1]
+
+
+class FixedDockLock:
+    """Confirm and filter a stationary face center in the odometry frame."""
+
+    def __init__(self):
+        self.center = None
+        self.pending = []
+        self.last_seen = float('-inf')
+
+    def prior(self, stamp):
+        if stamp - self.last_seen > 6.0:
+            self.center = None
+        return self.center
+
+    def update(self, point, stamp):
+        if self.prior(stamp) is not None:
+            if np.linalg.norm(point - self.center) > 0.15:
+                return None
+            self.center = 0.8 * self.center + 0.2 * point
+        else:
+            self.pending = [(t, p) for t, p in self.pending
+                            if 0.0 < stamp - t <= 0.8 and np.linalg.norm(point - p) <= 0.07]
+            self.pending.append((stamp, point))
+            if len(self.pending) < 3:
+                return None
+            self.center = np.mean([p for _, p in self.pending], axis=0)
+            self.pending.clear()
+        self.last_seen = stamp
+        return self.center
+
+
 class PoseTracker:
     """Time-aware smoothing and motion gates; reject inconsistent jumps."""
     def __init__(self):
@@ -728,6 +824,7 @@ class Perception(Node):
         cv2.setNumThreads(1)  # Avoid competing with camera encoding across CPU cores.
         self.bridge = CvBridge()
         self.tracker = PoseTracker()
+        self.fixed_lock = FixedDockLock()
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
         if p['publish_mount_tf']:
@@ -846,6 +943,9 @@ class Perception(Node):
                     and (candidate_depth.width,candidate_depth.height)==(bgr.shape[1],bgr.shape[0])):
                 depth_image=depth_in_meters(self.bridge.imgmsg_to_cv2(candidate_depth,'passthrough'),candidate_depth.encoding)
             info = self.camera_info
+            if depth_image is not None and info is not None and not self.get_parameter('capture_next_frame').value:
+                self.process(rgb, candidate_depth, info, bgr=bgr, depth_m=depth_image)
+                return
             region=None
             if not hasattr(self,'tracker'):
                 self.tracker=PoseTracker()
@@ -948,41 +1048,36 @@ class Perception(Node):
             if not np.isfinite(k).all() or k[0, 0] <= 0 or k[1, 1] <= 0 or not np.isfinite(distortion).all():
                 raise ValueError('Invalid camera intrinsics')
             depth = depth_m if depth_m is not None else depth_in_meters(self.bridge.imgmsg_to_cv2(depth_msg, 'passthrough'), depth_msg.encoding)
-            if detection is None:
-                detection = detect_face(bgr, self.values['brown_hsv_low'], self.values['brown_hsv_high'],
-                                        self.values['min_contour_area'], warn=self.warn)
-            if detection is None:
-                self.warn('No brown rectangular target found; check lighting and brown_hsv_low/high')
-                return
-            measurement = estimate_target(bgr, depth, k, distortion, self.dimensions,
-                                     self.values['brown_hsv_low'], self.values['brown_hsv_high'],
-                                     self.values['min_contour_area'], self.values['depth_tolerance'],
-                                     self.values['max_reprojection_error'], detection=detection, warn=self.warn)
-            if not hasattr(self,'tracker'):
-                self.tracker=PoseTracker()
-            stamp=Perception.stamp_seconds(rgb.header)
-            result = None
-            if measurement is not None:
-                result = pose_geometry(measurement['center'], measurement['rotation'],
-                                       self.dimensions, k, distortion,
-                                       pose_source=measurement.get('pose_source', 'measured_edges'))
-            appearance=getattr(detection,'appearance',None)
-            if result is not None and appearance is not None:
-                brown_mask,scale=appearance
-                if interior_support(result['corners']*scale,brown_mask) is None:
-                    result=None
-            if result is None:
-                previous = self.tracker.result if self.tracker.stamp is not None and 0 < stamp - self.tracker.stamp < 0.5 else None
-                result = fit_visible_face(bgr, depth, k, distortion, self.dimensions,
-                                          detection, previous=previous)
-            if result is None:
-                self.tracker.failures+=1
-                self.warn('Pose rejected: insufficient consistent face depth, appearance and visible boundary support')
-                return
+            stamp = self.stamp_seconds(rgb.header)
+            capture_time = Time.from_msg(rgb.header.stamp)
             try:
-                transform = self.buffer.lookup_transform(self.values['base_frame'], rgb.header.frame_id, Time.from_msg(rgb.header.stamp))
-            except TransformException as error:
-                self.warn(f'Camera point detected, but base TF unavailable: {error}')
+                transform = self.buffer.lookup_transform(self.values['base_frame'], rgb.header.frame_id, capture_time)
+                try:
+                    camera_to_odom = self.buffer.lookup_transform('odom', rgb.header.frame_id, capture_time)
+                    odom_to_camera = self.buffer.lookup_transform(rgb.header.frame_id, 'odom', capture_time)
+                except TransformException:
+                    camera_to_odom = self.buffer.lookup_transform('odom', rgb.header.frame_id, Time())
+                    latest = Time.from_msg(camera_to_odom.header.stamp)
+                    if abs((latest - capture_time).nanoseconds) > 150_000_000:
+                        raise
+                    odom_to_camera = self.buffer.lookup_transform(rgb.header.frame_id, 'odom', latest)
+            except TransformException:
+                self.warn('Dock lock waiting for camera-to-odom transform')
+                return
+
+            def transform_xyz(xyz, tf):
+                point = PointStamped(point=Point(x=float(xyz[0]), y=float(xyz[1]), z=float(xyz[2])))
+                p = do_transform_point(point, tf).point
+                return np.array([p.x, p.y, p.z])
+
+            anchor = self.fixed_lock.prior(stamp)
+            prior = None if anchor is None else transform_xyz(anchor, odom_to_camera)
+            result = estimate_dock_face(
+                bgr, depth, k, distortion, self.dimensions,
+                self.values['brown_hsv_low'], self.values['brown_hsv_high'], prior=prior)
+            if result is None:
+                self.tracker.failures += 1
+                self.warn('No consistent brown face within the dock lock region')
                 return
             # The camera-to-base rotation expresses robot vertical in camera coordinates.
             q = transform.transform.rotation
@@ -992,9 +1087,16 @@ class Perception(Node):
                 self.tracker.failures += 1
                 self.warn('Pose rejected: the short brown edge must be within 30 degrees of vertical')
                 return
-            result=self.tracker.update(result,stamp,self.dimensions,k,distortion)
+            world_point = transform_xyz(result['surface'], camera_to_odom)
+            locked = self.fixed_lock.update(world_point, stamp)
+            if locked is None:
+                return
+            surface = transform_xyz(locked, odom_to_camera)
+            rotation = result['rotation']
+            result = pose_geometry(surface + rotation[:, 2] * self.dimensions[2] / 2,
+                                   rotation, self.dimensions, k, distortion)
             if result is None:
-                return  # No stale pose is republished while a jump is being checked.
+                return
             point = PointStamped(header=rgb.header)
             point.point.x, point.point.y, point.point.z = map(float, result['surface'])
             self.point_camera_pub.publish(point)
