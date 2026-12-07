@@ -103,6 +103,8 @@ controller_server:
       linear_granularity: 0.025
       angular_granularity: 0.025
       transform_tolerance: 0.3
+      # Enter rotation-only mode inside the 20 cm goal checker window.
+      xy_goal_tolerance: 0.17
       trans_stopped_velocity: 0.01
       short_circuit_trajectory_evaluation: true
       stateful: true

@@ -180,7 +180,7 @@ class AutoDock(Node):
                 return
             command.linear.x = 0.06
         elif self.phase == 'pause':
-            if now - self.phase_time >= 5.0:
+            if now - self.phase_time >= 8.0:
                 self.enter('reverse')
                 return
         else:
