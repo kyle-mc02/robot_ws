@@ -298,7 +298,8 @@ class WaypointReturn(Node):
     async def execute_return(self):
         try:
             while self.return_poses and not self.stop_requested:
-                if not await self.align_for_departure(self.return_poses[0], 'Return'):
+                final_leg = len(self.return_poses) == 1
+                if not final_leg and not await self.align_for_departure(self.return_poses[0], 'Return'):
                     return
                 leg = self.return_total - len(self.return_poses) + 1
                 target = deepcopy(self.return_poses[0])
@@ -307,7 +308,7 @@ class WaypointReturn(Node):
                 self.message = f'Return leg {leg}/{self.return_total} to ({p.x:.2f}, {p.y:.2f})'
                 self.publish_status()
                 self.get_logger().info(self.message)
-                tree = self.home_tree if len(self.return_poses) == 1 else self.return_tree
+                tree = self.home_tree if final_leg else self.return_tree
                 request = NavigateToPose.Goal(pose=target, behavior_tree=tree)
                 status, result = await self.run_action(self.client, request)
                 if status != GoalStatus.STATUS_SUCCEEDED or self.stop_requested:

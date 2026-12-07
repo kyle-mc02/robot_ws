@@ -159,7 +159,7 @@ controller_server:
       stateful: true
       critics: [RotateToGoal, Oscillation, BaseObstacle, PreferForward, GoalAlign, PathAlign, PathDist, GoalDist]
       BaseObstacle.scale: 0.05
-      PreferForward.scale: 8.0
+      PreferForward.scale: 0.0
       PreferForward.penalty: 1.0
       PreferForward.strafe_x: 0.0
       PreferForward.theta_scale: 0.0

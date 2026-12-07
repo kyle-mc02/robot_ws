@@ -19,6 +19,7 @@ NAV2_MAX_FORWARD = 0.29
 NAV2_MAX_REVERSE = 0.10
 NAV2_MAX_YAW_RATE = 0.50
 NAV2_PIVOT_START_REQUEST = 0.11
+DOCK_CRAWL_START_REQUEST = 0.016
 
 # Bound the nominal track request sent to the driver. These correspond to
 # approximately 122 PWM per side in autonomy.
@@ -131,6 +132,10 @@ class CommandRouter(Node):
         if (self.mode == 'NAV2' and velocity == 0.0 and abs(yaw_rate) >= 0.05
                 and abs(self.measured[0]) < 0.02 and abs(self.measured[1]) < 0.02):
             turn = math.copysign(max(abs(turn), NAV2_PIVOT_START_REQUEST), yaw_rate)
+        # Help the dock crawl break static friction before resuming velocity feedback.
+        if (self.mode == 'DOCK' and 0.0 < velocity <= 0.06 and yaw_rate == 0.0
+                and abs(self.measured[0]) < 0.015 and abs(self.measured[1]) < 0.02):
+            forward = max(forward, DOCK_CRAWL_START_REQUEST)
         # Limit both tracks together to preserve the requested curvature.
         scale = max(1.0, (abs(forward) + 0.22 * abs(turn)) / limit)
         if scale > 1.0:
