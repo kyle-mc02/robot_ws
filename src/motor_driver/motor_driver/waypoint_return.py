@@ -282,7 +282,7 @@ class WaypointReturn(Node):
         if current is None:
             self.message = f'{label} stopped. Live-map pose unavailable'
             return False
-        turn = turnaround_angle(current, target)
+        turn = turnaround_angle(current, target, minimum_distance=0.20 if label == 'Return' else 0.45)
         if not turn:
             return True
         self.message = f'{label}: turning around'
@@ -329,11 +329,11 @@ def pose_yaw(pose):
                       1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 
-def turnaround_angle(current, target):
+def turnaround_angle(current, target, minimum_distance=0.45):
     """Face distant goals behind the robot before starting path following."""
     dx = target.pose.position.x - current.pose.position.x
     dy = target.pose.position.y - current.pose.position.y
-    if math.hypot(dx, dy) <= 0.45:
+    if math.hypot(dx, dy) <= minimum_distance:
         return 0.0
     yaw = pose_yaw(current)
     heading_error = math.atan2(dy, dx) - yaw

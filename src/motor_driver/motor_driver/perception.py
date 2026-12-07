@@ -5,6 +5,7 @@ Box axes: x along the 42 cm face edge, y along the 24 cm edge, z into the
 Unmarked faces cannot identify front/back or resolve every
 180-degree symmetry; orientation is a consistent geometric estimate.
 """
+from collections import deque
 import math
 import heapq
 import json
@@ -507,6 +508,132 @@ def pose_geometry(center, rotation, dimensions, k, distortion, **metadata):
                 corners=pixels[:4],pixel=pixels[4],**metadata)
 
 
+def candidate_plane(depth,detection,k,distortion,tolerance=.04):
+    cached=getattr(detection,'plane',None)
+    if cached is not None:return cached
+    return fit_surface_plane(surface_samples(depth, detection, k, distortion), tolerance)
+
+
+def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=None,previous=None):
+    """Sparse fixed-size local search scored against depth AND visible RGB edges.
+
+    Unlike the other branch's all-angle image correlations, project only a
+    bounded set of model samples. Off-image samples are unobserved, not empty.
+    """
+    plane=candidate_plane(depth,detection,k,distortion)
+    if plane is None:return None
+    _,normal,plane_center=plane
+    width,height,thickness=dimensions
+    corners=detection[0]
+    observed_xyz = intersect_plane(corners, normal, plane_center, k, distortion)
+    if observed_xyz is None:
+        return None
+    edge=(observed_xyz[1]-observed_xyz[0]+observed_xyz[2]-observed_xyz[3])/2
+    edge-=normal*(edge@normal)
+    if np.linalg.norm(edge)<1e-6:return None
+    ex=edge/np.linalg.norm(edge);ey=np.cross(normal,ex)
+    seeds=[]
+    if measurement is not None:
+        seeds.append((measurement['surface'],measurement['rotation'][:,0],True))
+    else:
+        for axis in (ex,ey):
+            down=np.cross(normal,ex)
+            center=observed_xyz.mean(axis=0)
+            # Use the measured top to initialize a bottom-clipped face.
+            if getattr(detection,'top_edge',None) is not None:
+                top_xyz = intersect_plane(detection.top_edge, normal, plane_center, k, distortion)
+                if top_xyz is None:
+                    continue
+                vertical=height if abs(axis@ex)>.9 else width
+                center=top_xyz.mean(axis=0)+down*vertical/2
+            seeds.append((center,axis,False))
+    if previous is not None:
+        seeds.append((previous['surface'],previous['rotation'][:,0],True))
+    h,w=depth.shape
+    allow_partial=bool(getattr(detection,'top_edge',None) is not None or
+                       np.any(corners[:,0]<3) or np.any(corners[:,0]>w-4) or
+                       np.any(corners[:,1]<3) or np.any(corners[:,1]>h-4))
+    # Restrict edge computation to the candidate neighborhood.
+    x0=max(0,int(corners[:,0].min())-30);x1=min(w,int(corners[:,0].max())+31)
+    y0=max(0,int(corners[:,1].min())-30);y1=min(h,int(corners[:,1].max())+31)
+    if x1<=x0 or y1<=y0:return None
+    gray=cv2.cvtColor(bgr[y0:y1,x0:x1],cv2.COLOR_BGR2GRAY)
+    scale=min(1.,320./gray.shape[1])
+    if scale<1:gray=cv2.resize(gray,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+    edges=cv2.Canny(gray,40,100)
+    distances=cv2.distanceTransform(255-edges,cv2.DIST_L2,3)
+    # 35 face-interior samples and 64 edge samples, independent of image area.
+    gx,gy=np.meshgrid(np.linspace(-.42,.42,7)*width,np.linspace(-.42,.42,5)*height)
+    interior=np.column_stack([gx.ravel(),gy.ravel()])
+    unit=np.linspace(-.5,.5,16)
+    border=np.vstack([np.column_stack([unit*width,np.full(16,-height/2)]),
+                      np.column_stack([np.full(16,width/2),unit*height]),
+                      np.column_stack([unit*width,np.full(16,height/2)]),
+                      np.column_stack([np.full(16,-width/2),unit*height])])
+    local=np.vstack([interior,border])
+    centers=[];rotations=[];priors=[]
+    for center,axis,anchored in seeds:
+        axis=axis-normal*(axis@normal)
+        length=np.linalg.norm(axis)
+        if length<1e-6:continue
+        axis/=length
+        other=np.cross(normal,axis)
+        center=center-normal*((center-plane_center)@normal)
+        angles=(-3.,0.,3.) if anchored else (-12.,-6.,0.,6.,12.)
+        radius=.015 if anchored else .03
+        for degrees in angles:
+            angle=math.radians(degrees)
+            rx=math.cos(angle)*axis+math.sin(angle)*other;ry=np.cross(normal,rx)
+            for dx in (-radius,0.,radius):
+                for dy in (-radius,0.,radius):
+                    centers.append(center+rx*dx+ry*dy)
+                    rotations.append(np.column_stack([rx,ry,normal]))
+                    priors.append((dx/radius)**2+(dy/radius)**2+(degrees/12.)**2)
+    if not centers:return None
+    centers=np.asarray(centers);rotations=np.asarray(rotations)
+    xyz=centers[:,None,:]+local[None,:,0,None]*rotations[:,None,:,0]+local[None,:,1,None]*rotations[:,None,:,1]
+    pixels=project_points(xyz.reshape(-1, 3), k, distortion).reshape(len(centers), -1, 2)
+    # Reuse the configured appearance masks from detection.
+    appearance=getattr(detection,'appearance',None)
+    best=None
+    for i,(points,uv) in enumerate(zip(xyz,pixels)):
+        if np.any(points[:,2]<=.1) or not np.isfinite(uv).all():continue
+        visible=(uv[:,0]>=0)&(uv[:,0]<w-1)&(uv[:,1]>=0)&(uv[:,1]<h-1)
+        inside=visible[:len(interior)]
+        if inside.sum()<12 or (not allow_partial and inside.mean()<.98):continue
+        loc=np.rint(uv[:len(interior)][inside]).astype(int)
+        z=depth[loc[:,1],loc[:,0]]
+        residual=np.abs(z-points[:len(interior)][inside,2])
+        good=np.isfinite(z)&(z>.1)&(residual<.025)
+        coverage=good.mean()
+        if coverage<.75:continue
+        appearance_error=0.
+        if appearance is not None:
+            brown_mask,appearance_scale=appearance
+            samples=np.rint(uv[:len(interior)][inside]*appearance_scale).astype(int)
+            samples[:,0]=np.clip(samples[:,0],0,brown_mask.shape[1]-1)
+            samples[:,1]=np.clip(samples[:,1],0,brown_mask.shape[0]-1)
+            color_good=brown_mask[samples[:,1],samples[:,0]]>0
+            if (color_good&good).mean()<.55:continue
+            appearance_error=2*(1-color_good.mean())
+        projected=(uv[len(interior):]-[x0,y0])*scale
+        edge_visible=visible[len(interior):]&(projected[:,0]>=0)&(projected[:,0]<distances.shape[1]-1)&(projected[:,1]>=0)&(projected[:,1]<distances.shape[0]-1)
+        if edge_visible.sum()<20:continue
+        loc=np.rint(projected[edge_visible]).astype(int)
+        edge_error=np.minimum(distances[loc[:,1],loc[:,0]]/scale,15).mean()
+        if edge_error>7.:continue
+        score=float(edge_error+8*(1-coverage)+.25*priors[i]+appearance_error)
+        # Strong measured borders should anchor position, not merely plane occupancy.
+        if measurement is not None:
+            score+=float(np.linalg.norm(centers[i]-measurement['surface']))*60
+        if best is None or score<best[0]:best=(score,i,coverage,float(edge_error))
+    if best is None:return None
+    score,i,coverage,edge_error=best
+    source=measurement.get('pose_source','measured_edges') if measurement else 'fixed_face_local_fit'
+    return pose_geometry(centers[i]+normal*thickness/2,rotations[i],dimensions,k,distortion,
+                         score=score,coverage=coverage,edge_error=edge_error,pose_source=source)
+
+
 class PoseTracker:
     """Time-aware smoothing and motion gates; reject inconsistent jumps."""
     def __init__(self):
@@ -623,6 +750,7 @@ class Perception(Node):
         self.debug_pub = self.create_publisher(CompressedImage, '/perception/debug/compressed', qos_profile_sensor_data)
         self.latest_rgb = None
         self.latest_depth = None
+        self.depth_history = deque(maxlen=8)
         self.camera_info = None
         self.rgb_sub = self.create_subscription(CompressedImage, p['rgb_topic'], self.rgb_callback, qos_profile_sensor_data)
         self.depth_sub = self.create_subscription(Image, p['depth_topic'], self.depth_callback, qos_profile_sensor_data)
@@ -640,6 +768,7 @@ class Perception(Node):
 
     def depth_callback(self, depth):
         self.latest_depth = depth
+        self.depth_history.append(depth)
         if self.dock_depth_anchor is None or self.camera_info is None:
             return
         try:
@@ -686,7 +815,10 @@ class Perception(Node):
         try:
             bgr = self.bridge.compressed_imgmsg_to_cv2(rgb, 'bgr8')
             depth_image=None
-            candidate_depth=self.latest_depth
+            stamp = self.stamp_seconds(rgb.header)
+            candidate_depth = min(
+                (frame for frame in self.depth_history if frame.header.frame_id == rgb.header.frame_id),
+                key=lambda frame: abs(self.stamp_seconds(frame.header) - stamp), default=None)
             if (candidate_depth is not None and candidate_depth.header.frame_id==rgb.header.frame_id
                     and abs(self.stamp_seconds(candidate_depth.header)-self.stamp_seconds(rgb.header))<=.1
                     and (candidate_depth.width,candidate_depth.height)==(bgr.shape[1],bgr.shape[0])):
@@ -728,8 +860,8 @@ class Perception(Node):
             rays = make_marker(rgb.header, 'detection_rays', 4, Marker.LINE_LIST,
                                (.002, 0., 0.), (0., 1., 0., .15), points=points, lifetime=.6)
             self.marker_pub.publish(MarkerArray(markers=[rays]))
-            depth = self.latest_depth
-            if depth is None or abs(self.stamp_seconds(depth.header)-self.stamp_seconds(rgb.header)) > 0.1:
+            depth = candidate_depth
+            if depth_image is None:
                 self.warn('2D detection active; aligned depth is missing or older than 0.1 s')
                 return
             self.process(rgb, depth, info, bgr=bgr, detection=detection, depth_m=depth_image)
@@ -817,6 +949,10 @@ class Perception(Node):
                 brown_mask,scale=appearance
                 if interior_support(result['corners']*scale,brown_mask) is None:
                     result=None
+            if result is None:
+                previous = self.tracker.result if self.tracker.stamp is not None and 0 < stamp - self.tracker.stamp < 0.5 else None
+                result = fit_visible_face(bgr, depth, k, distortion, self.dimensions,
+                                          detection, previous=previous)
             if result is None:
                 self.tracker.failures+=1
                 self.warn('Pose rejected: insufficient consistent face depth, appearance and visible boundary support')
