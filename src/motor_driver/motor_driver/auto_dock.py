@@ -21,6 +21,7 @@ APPROACH_TURN_LIMIT = 0.22
 ALIGN_ENTER = math.radians(8)
 ALIGN_EXIT = math.radians(3)
 MIN_ALIGN_CLEARANCE = 0.35
+SAVED_APPROACH_CLEARANCE = 0.75
 
 
 class AutoDock(Node):
@@ -139,8 +140,9 @@ class AutoDock(Node):
                 elif abs(bearing) <= ALIGN_EXIT:
                     self.approach_aligned = True
 
-                if clearance <= MIN_ALIGN_CLEARANCE and self.approach_aligned and abs(y) <= 0.05:
+                if clearance <= SAVED_APPROACH_CLEARANCE and abs(bearing) <= ALIGN_EXIT and abs(y) <= 0.05:
                     if self.save_target():
+                        self.get_logger().info(f'Saved dock target at {clearance:.2f} m clearance')
                         self.enter('final_approach')
                     return
                 if clearance <= MIN_ALIGN_CLEARANCE and abs(y) > 0.05:
@@ -158,12 +160,15 @@ class AutoDock(Node):
                     command.angular.z = steering_scale * bearing
             else:
                 self.approach_aligned = False
+                if now - max(self.phase_time, self.target_time) >= 1.25:
+                    self.finish('Docking stopped: target lost before odometry handoff')
+                    return
         elif self.phase == 'final_approach':
             x, y, yaw = self.odom
             dx, dy = self.saved_target[0] - x, self.saved_target[1] - y
             clearance = dx * math.cos(yaw) + dy * math.sin(yaw) - self.front_offset
             lateral = -dx * math.sin(yaw) + dy * math.cos(yaw)
-            if abs(lateral) > 0.06 or clearance > MIN_ALIGN_CLEARANCE + 0.08:
+            if abs(lateral) > 0.06 or clearance > SAVED_APPROACH_CLEARANCE + 0.08:
                 self.finish('Docking stopped: saved target outside the straight approach corridor')
                 return
             if self.depth and now - self.depth[1] < 0.25 and self.depth[0] - self.front_offset <= 0.20:
