@@ -1,8 +1,8 @@
-"""Brown/black rectangular-face RGB-D detection; independent of motor control.
+"""Brown rectangular-face RGB-D detection; independent of motor control.
 
-Box axes: x along the 42 cm face edge, y along the 32 cm edge, z into the
-5.5 cm thickness. Pose origin is the box center. Broad, side and end faces
-share those axes. Unmarked faces cannot identify front/back or resolve every
+Box axes: x along the 42 cm face edge, y along the 24 cm edge, z into the
+5.5 cm thickness. The broad brown face defines the pose of the box center.
+Unmarked faces cannot identify front/back or resolve every
 180-degree symmetry; orientation is a consistent geometric estimate.
 """
 import math
@@ -190,13 +190,8 @@ def three_visible_edges(points, seed, offset):
     return np.array(corners),lines
 
 
-def interior_support(corners, brown, dark, foreground=None):
-    """Score 32x24 interior samples; tolerate a small occlusion, not a large gap.
-
-    Brown and nearby dark markings are appearance support. When available,
-    the depth-selected surface is required as well. Image-clipped samples
-    are unobserved rather than background.
-    """
+def interior_support(corners, brown):
+    """Score brown support over the visible portion of the face."""
     corners=np.asarray(corners,np.float32)
     if not np.isfinite(corners).all() or not cv2.isContourConvex(corners):return None
     transform=cv2.getPerspectiveTransform(np.array([[0,0],[1,0],[1,1],[0,1]],np.float32),corners)
@@ -207,21 +202,18 @@ def interior_support(corners, brown, dark, foreground=None):
     if visible.sum()<96:return None
     x=np.clip(np.rint(uv[:,:,0]).astype(int),0,w-1)
     y=np.clip(np.rint(uv[:,:,1]).astype(int),0,h-1)
-    brown_samples=brown[y,x]>0
-    matches=brown_samples|(dark[y,x]>0)
-    if foreground is not None:matches &= foreground[y,x]
-    coverage=float(matches[visible].mean())
-    brown_fraction=float(brown_samples[visible].mean())
+    matches = brown[y, x] > 0
+    coverage = float(matches[visible].mean())
     bad=(visible&~matches).astype(np.uint8)
     count,_,stats,_=cv2.connectedComponentsWithStats(bad,8)
     largest=float(stats[1:,cv2.CC_STAT_AREA].max()/visible.sum()) if count>1 else 0.
-    if coverage<.55 or brown_fraction<.55 or largest>.35:return None
+    if coverage<.55 or largest>.35:return None
     return dict(score=coverage-.8*largest,
                 coverage=coverage,largest_gap=largest)
 
 
 def detect_face(bgr, hsv_low, hsv_high, minimum_area, warn=None, depth=None, search_region=None):
-    """HSV locates brown; recover surrounding dark borders in a small local ROI."""
+    """Find perspective corners on the boundary of the brown mask."""
     scale = min(1.0, 320.0 / bgr.shape[1])
     small = cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else bgr
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
@@ -236,7 +228,6 @@ def detect_face(bgr, hsv_low, hsv_high, minimum_area, warn=None, depth=None, sea
         brown[~foreground]=0
     mask = cv2.morphologyEx(brown, cv2.MORPH_OPEN, np.ones((3,3),np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5,5),np.uint8))
-    dark = np.zeros_like(brown)  # Dock acquisition uses brown appearance only.
     best_detection=None;best_score=-float('inf')
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     ranked = ((cv2.contourArea(c), i) for i, c in enumerate(contours))
@@ -248,11 +239,8 @@ def detect_face(bgr, hsv_low, hsv_high, minimum_area, warn=None, depth=None, sea
         pad = max(5, int(min(w,h)*0.25))
         x0, y0 = max(0,x-pad), max(0,y-pad)
         x1, y1 = min(small.shape[1],x+w+pad), min(small.shape[0],y+h+pad)
-        # Include nearby dark frame, but not pale floor merely sharing brown hue.
-        combined = ((brown[y0:y1,x0:x1] > 0) | (dark[y0:y1,x0:x1]>0)).astype(np.uint8)*255
-        if foreground is not None:
-            combined[~foreground[y0:y1,x0:x1]]=0
-        combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, np.ones((3,3),np.uint8))
+        brown_roi = brown[y0:y1, x0:x1]
+        combined = cv2.morphologyEx(brown_roi, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         local, _ = cv2.findContours(combined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         seed_center = (x+w/2-x0, y+h/2-y0)
         candidates = []
@@ -269,13 +257,11 @@ def detect_face(bgr, hsv_low, hsv_high, minimum_area, warn=None, depth=None, sea
                     if (np.any(global_quad[:,0]<=1) or np.any(global_quad[:,1]<=1)
                             or np.any(global_quad[:,0]>=small.shape[1]-2) or np.any(global_quad[:,1]>=small.shape[0]-2)):
                         continue  # Image-clipped/background contours cannot supply four face corners.
-                    support=interior_support(ordered_corners(global_quad),brown,dark,foreground)
+                    support=interior_support(ordered_corners(global_quad),brown)
                     if support is not None:
                         candidates.append((support['score'],global_quad))
                     break
-        edges = cv2.Canny(cv2.cvtColor(small[y0:y1,x0:x1], cv2.COLOR_BGR2GRAY), 40, 100)
-        if foreground is not None:
-            edges[~foreground[y0:y1,x0:x1]] = 0
+        edges = cv2.Canny(brown_roi, 40, 100)
         pose_corners = None
         if candidates:
             pose_corners = ordered_corners(max(candidates,key=lambda q:q[0])[1]/scale)
@@ -289,7 +275,7 @@ def detect_face(bgr, hsv_low, hsv_high, minimum_area, warn=None, depth=None, sea
                         and cv2.contourArea(candidate.astype(np.float32)) < area/scale**2*2.0):
                     pose_corners = candidate
             corners = pose_corners if pose_corners is not None else ordered_corners(cv2.boxPoints(cv2.minAreaRect(seed))/scale)
-        support=interior_support(corners*scale,brown,dark,foreground)
+        support=interior_support(corners*scale,brown)
         if support is None:continue
         homography = cv2.getPerspectiveTransform(
             np.array([[0,0],[1,0],[1,1],[0,1]],np.float32),corners.astype(np.float32))
@@ -300,6 +286,8 @@ def detect_face(bgr, hsv_low, hsv_high, minimum_area, warn=None, depth=None, sea
         right,bottom = min(bgr.shape[1],rx+rw),min(bgr.shape[0],ry+rh)
         polygon = np.zeros((bottom-ry,right-rx),np.uint8)
         cv2.fillConvexPoly(polygon,integer-[rx,ry],255)
+        if x <= 1 or y <= 1 or x + w >= small.shape[1] - 1 or y + h >= small.shape[0] - 1:
+            pose_corners = None
         detection=FaceDetection(corners,pixel,(polygon,rx,ry),pose_corners)
         detection.top_edge=None
         # Do not mistake a clipped frame boundary for a physical box edge.
@@ -315,7 +303,7 @@ def detect_face(bgr, hsv_low, hsv_high, minimum_area, warn=None, depth=None, sea
         if support['score']>best_score:
             best_score=support['score'];best_detection=detection
             detection.interior=support
-            detection.appearance=(brown,dark,scale)
+            detection.appearance=(brown,scale)
     return best_detection
 
 
@@ -379,12 +367,12 @@ def estimate_bottom_clipped(depth,k,distortion,dimensions,detection,tolerance,wa
         return None
     edge=top_xyz[1]-top_xyz[0];length=np.linalg.norm(edge)
     width,height,thickness=dimensions
-    errors=np.abs(length/np.array([width,height])-1.)
-    axis=int(errors.argmin())
-    if errors[axis]>.10:return None
-    right=edge/length;down=np.cross(normal,right);down/=np.linalg.norm(down)
-    vertical=height if axis==0 else width
-    xyz=np.array([top_xyz[0],top_xyz[1],top_xyz[1]+down*vertical,top_xyz[0]+down*vertical])
+    if abs(length / width - 1) > 0.10:
+        return None
+    right = edge / length
+    down = np.cross(normal, right)
+    down /= np.linalg.norm(down)
+    xyz = np.array([top_xyz[0], top_xyz[1], top_xyz[1] + down * height, top_xyz[0] + down * height])
     if not np.isfinite(xyz).all() or np.any(xyz[:,2]<=0.1):
         return None
     corners=project_points(xyz, k, distortion)
@@ -396,8 +384,7 @@ def estimate_bottom_clipped(depth,k,distortion,dimensions,detection,tolerance,wa
         if abs(direction[0]*delta[1]-direction[1]*delta[0])>6.:
             return None
     surface=xyz.mean(axis=0)
-    axis_x=right if axis==0 else down
-    rotation = face_rotation(axis_x, normal)
+    rotation = face_rotation(right, normal)
     pixel=project_points(surface[None], k, distortion)[0]
     return {'corners_camera':xyz,'pixel':pixel,'surface':surface,
             'center':surface+normal*thickness/2,'rotation':rotation,'corners':corners,
@@ -442,8 +429,23 @@ def estimate_target(bgr, depth, k, distortion, dimensions, hsv_low, hsv_high,
     if plane is None:
         return reject('depth does not support one dominant flat face; use the closed patterned side')
     samples, measured_normal, measured_center = plane
+    xyz = intersect_plane(corners, measured_normal, measured_center, k, distortion)
+    if xyz is None:
+        return reject('face-corner rays are inconsistent with the depth plane')
+    edges = np.roll(xyz, -1, axis=0) - xyz
+    lengths = np.linalg.norm(edges, axis=1)
+    if not np.isfinite(lengths).all() or np.any(lengths <= 0):
+        return reject('invalid physical face edges')
+    unit_edges = edges / lengths[:, None]
+    if np.any(np.abs(np.sum(unit_edges * np.roll(unit_edges, -1, axis=0), axis=1)) > 0.15):
+        return reject('brown face edges do not meet at right angles')
+    expected = np.array([width, height, width, height])
+    shifts = [shift for shift in range(2)
+              if np.all(np.abs(np.roll(lengths, shift) / expected - 1) <= 0.10)]
+    if not shifts:
+        return reject('brown face edges do not match the configured width and height')
     best = None
-    for shift in range(2):  # 180-degree alternatives are symmetry-equivalent.
+    for shift in shifts:
         image_points = np.ascontiguousarray(np.roll(corners, shift, axis=0))
         result = cv2.solvePnPGeneric(object_points, image_points, k, distortion, flags=cv2.SOLVEPNP_IPPE)
         if not result[0]:
@@ -469,21 +471,11 @@ def estimate_target(bgr, depth, k, distortion, dimensions, hsv_low, hsv_high,
             if best is None or score < best[0] - 1e-6:
                 best = (score, translation + normal * thickness/2, rotation)
     if best is None:
-        # RGB-D alternative: intersect true image corners with the measured plane.
-        # Validate physical edge lengths and orthogonality, instead of weakening PnP.
-        xyz = intersect_plane(corners, measured_normal, measured_center, k, distortion)
-        if xyz is None:
-            return reject('face-corner rays are inconsistent with depth plane')
-        lengths=np.linalg.norm(np.roll(xyz,-1,axis=0)-xyz,axis=1)
-        for shift in range(2):
-            pts=np.roll(xyz,shift,axis=0)
-            edge_x=((pts[1]-pts[0])+(pts[2]-pts[3]))/2
-            edge_y=((pts[3]-pts[0])+(pts[2]-pts[1]))/2
-            measured=np.array([np.linalg.norm(edge_x),np.linalg.norm(edge_y)])
-            if np.any(np.abs(measured/[width,height]-1)>0.10):
-                continue
-            if abs(np.dot(edge_x,edge_y)/np.prod(measured))>0.15:
-                continue
+        # Fall back to the measured 3D rectangle when perspective fitting fails.
+        for shift in shifts:
+            pts = np.roll(xyz, shift, axis=0)
+            edge_x = ((pts[1] - pts[0]) + (pts[2] - pts[3])) / 2
+            edge_y = ((pts[3] - pts[0]) + (pts[2] - pts[1])) / 2
             rotation = face_rotation(edge_x, measured_normal)
             if rotation[:, 1] @ edge_y < 0:
                 continue
@@ -503,191 +495,16 @@ def estimate_target(bgr, depth, k, distortion, dimensions, hsv_low, hsv_high,
     return {'corners_camera': corners_camera, 'pixel': pixel, 'surface': surface, 'center': center, 'rotation': best[2], 'corners': corners}
 
 
-def face_model(rotation,dimensions,kind):
-    """Visible-face axes expressed in the fixed physical box frame."""
-    width,height,thickness=dimensions
-    if kind=='side':
-        basis=np.array([[0,0,1],[0,1,0],[-1,0,0]],float)
-        return rotation@basis,np.array([thickness,height,width])
-    if kind=='end':
-        basis=np.array([[1,0,0],[0,0,1],[0,-1,0]],float)
-        return rotation@basis,np.array([width,thickness,height])
-    return rotation,np.asarray(dimensions)
-
-
 def pose_geometry(center, rotation, dimensions, k, distortion, **metadata):
     """One fixed-size model supplies outline, center marker and reported pose."""
-    face_kind=metadata.get('face_kind','broad')
-    local_rotation,local_dimensions=face_model(rotation,dimensions,face_kind)
-    width,height,thickness=local_dimensions
-    face=center-local_rotation[:,2]*thickness/2
+    width, height, thickness = dimensions
+    face=center-rotation[:,2]*thickness/2
     signs=np.array([[-1,-1],[1,-1],[1,1],[-1,1]],float)
-    xyz=face+signs[:,:1]*local_rotation[:,0]*width/2+signs[:,1:]*local_rotation[:,1]*height/2
+    xyz=face+signs[:,:1]*rotation[:,0]*width/2+signs[:,1:]*rotation[:,1]*height/2
     if not np.isfinite(xyz).all() or np.any(xyz[:,2]<=.05):return None
     pixels=project_points(np.vstack([xyz, face]), k, distortion)
     return dict(center=center,rotation=rotation,surface=face,corners_camera=xyz,
                 corners=pixels[:4],pixel=pixels[4],**metadata)
-
-
-def candidate_plane(depth,detection,k,distortion,tolerance=.04):
-    cached=getattr(detection,'plane',None)
-    if cached is not None:return cached
-    return fit_surface_plane(surface_samples(depth, detection, k, distortion), tolerance)
-
-
-def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=None,previous=None):
-    """Sparse fixed-size local search scored against depth AND visible RGB edges.
-
-    Unlike the other branch's all-angle image correlations, project only a
-    bounded set of model samples. Off-image samples are unobserved, not empty.
-    """
-    plane=candidate_plane(depth,detection,k,distortion)
-    if plane is None:return None
-    _,normal,plane_center=plane
-    width,height,thickness=dimensions
-    corners=detection[0]
-    observed_xyz = intersect_plane(corners, normal, plane_center, k, distortion)
-    if observed_xyz is None:
-        return None
-    edge=(observed_xyz[1]-observed_xyz[0]+observed_xyz[2]-observed_xyz[3])/2
-    edge-=normal*(edge@normal)
-    if np.linalg.norm(edge)<1e-6:return None
-    ex=edge/np.linalg.norm(edge);ey=np.cross(normal,ex)
-    seeds=[]
-    if measurement is not None:
-        seeds.append((measurement['surface'],measurement['rotation'][:,0],True))
-    else:
-        for axis in (ex,ey):
-            down=np.cross(normal,ex)
-            center=observed_xyz.mean(axis=0)
-            # Use the measured top to initialize a bottom-clipped face.
-            if getattr(detection,'top_edge',None) is not None:
-                top_xyz = intersect_plane(detection.top_edge, normal, plane_center, k, distortion)
-                if top_xyz is None:
-                    continue
-                vertical=height if abs(axis@ex)>.9 else width
-                center=top_xyz.mean(axis=0)+down*vertical/2
-            seeds.append((center,axis,False))
-    if previous is not None:
-        seeds.append((previous['surface'],previous['rotation'][:,0],True))
-    h,w=depth.shape
-    allow_partial=bool(getattr(detection,'top_edge',None) is not None or
-                       np.any(corners[:,0]<3) or np.any(corners[:,0]>w-4) or
-                       np.any(corners[:,1]<3) or np.any(corners[:,1]>h-4))
-    # Restrict edge computation to the candidate neighborhood.
-    x0=max(0,int(corners[:,0].min())-30);x1=min(w,int(corners[:,0].max())+31)
-    y0=max(0,int(corners[:,1].min())-30);y1=min(h,int(corners[:,1].max())+31)
-    if x1<=x0 or y1<=y0:return None
-    gray=cv2.cvtColor(bgr[y0:y1,x0:x1],cv2.COLOR_BGR2GRAY)
-    scale=min(1.,320./gray.shape[1])
-    if scale<1:gray=cv2.resize(gray,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
-    edges=cv2.Canny(gray,40,100)
-    distances=cv2.distanceTransform(255-edges,cv2.DIST_L2,3)
-    # 35 face-interior samples and 64 edge samples, independent of image area.
-    gx,gy=np.meshgrid(np.linspace(-.42,.42,7)*width,np.linspace(-.42,.42,5)*height)
-    interior=np.column_stack([gx.ravel(),gy.ravel()])
-    unit=np.linspace(-.5,.5,16)
-    border=np.vstack([np.column_stack([unit*width,np.full(16,-height/2)]),
-                      np.column_stack([np.full(16,width/2),unit*height]),
-                      np.column_stack([unit*width,np.full(16,height/2)]),
-                      np.column_stack([np.full(16,-width/2),unit*height])])
-    local=np.vstack([interior,border])
-    centers=[];rotations=[];priors=[]
-    for center,axis,anchored in seeds:
-        axis=axis-normal*(axis@normal);axis/=np.linalg.norm(axis)
-        other=np.cross(normal,axis)
-        center=center-normal*((center-plane_center)@normal)
-        angles=(-3.,0.,3.) if anchored else (-12.,-6.,0.,6.,12.)
-        radius=.015 if anchored else .03
-        for degrees in angles:
-            angle=math.radians(degrees)
-            rx=math.cos(angle)*axis+math.sin(angle)*other;ry=np.cross(normal,rx)
-            for dx in (-radius,0.,radius):
-                for dy in (-radius,0.,radius):
-                    centers.append(center+rx*dx+ry*dy)
-                    rotations.append(np.column_stack([rx,ry,normal]))
-                    priors.append((dx/radius)**2+(dy/radius)**2+(degrees/12.)**2)
-    centers=np.asarray(centers);rotations=np.asarray(rotations)
-    xyz=centers[:,None,:]+local[None,:,0,None]*rotations[:,None,:,0]+local[None,:,1,None]*rotations[:,None,:,1]
-    pixels=project_points(xyz.reshape(-1, 3), k, distortion).reshape(len(centers), -1, 2)
-    # Reuse the configured appearance masks from detection.
-    appearance=getattr(detection,'appearance',None)
-    best=None
-    for i,(points,uv) in enumerate(zip(xyz,pixels)):
-        if np.any(points[:,2]<=.1) or not np.isfinite(uv).all():continue
-        visible=(uv[:,0]>=0)&(uv[:,0]<w-1)&(uv[:,1]>=0)&(uv[:,1]<h-1)
-        inside=visible[:len(interior)]
-        if inside.sum()<12 or (not allow_partial and inside.mean()<.98):continue
-        loc=np.rint(uv[:len(interior)][inside]).astype(int)
-        z=depth[loc[:,1],loc[:,0]]
-        residual=np.abs(z-points[:len(interior)][inside,2])
-        good=np.isfinite(z)&(z>.1)&(residual<.025)
-        coverage=good.mean()
-        if coverage<.75:continue
-        appearance_error=0.
-        if appearance is not None:
-            brown_mask,dark_mask,appearance_scale=appearance
-            samples=np.rint(uv[:len(interior)][inside]*appearance_scale).astype(int)
-            samples[:,0]=np.clip(samples[:,0],0,brown_mask.shape[1]-1)
-            samples[:,1]=np.clip(samples[:,1],0,brown_mask.shape[0]-1)
-            color_good=(brown_mask[samples[:,1],samples[:,0]]>0)|(dark_mask[samples[:,1],samples[:,0]]>0)
-            if (color_good&good).mean()<.55:continue
-            appearance_error=2*(1-color_good.mean())
-        projected=(uv[len(interior):]-[x0,y0])*scale
-        edge_visible=visible[len(interior):]&(projected[:,0]>=0)&(projected[:,0]<distances.shape[1]-1)&(projected[:,1]>=0)&(projected[:,1]<distances.shape[0]-1)
-        if edge_visible.sum()<20:continue
-        loc=np.rint(projected[edge_visible]).astype(int)
-        edge_error=np.minimum(distances[loc[:,1],loc[:,0]]/scale,15).mean()
-        if edge_error>7.:continue
-        score=float(edge_error+8*(1-coverage)+.25*priors[i]+appearance_error)
-        # Strong measured borders should anchor position, not merely plane occupancy.
-        if measurement is not None:
-            score+=float(np.linalg.norm(centers[i]-measurement['surface']))*60
-        if best is None or score<best[0]:best=(score,i,coverage,float(edge_error))
-    if best is None:return None
-    score,i,coverage,edge_error=best
-    source=measurement.get('pose_source','measured_edges') if measurement else 'fixed_face_local_fit'
-    return pose_geometry(centers[i]+normal*thickness/2,rotations[i],dimensions,k,distortion,
-                         score=score,coverage=coverage,edge_error=edge_error,pose_source=source)
-
-
-def fixed_face_fit(bgr,depth,k,distortion,dimensions,detection,measurement=None,previous=None):
-    """Try real cuboid faces; a narrow edge is not a malformed broad face.
-
-    Plain brown faces use their silhouette and depth, without requiring stripes.
-    Each returned rotation still describes the same physical box axes.
-    """
-    result=fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement,previous
-                           if previous is not None and previous.get('face_kind','broad')=='broad' else None)
-    if result is not None:
-        result['face_kind']='broad'
-        return result
-    best=None
-    for kind in ('side','end'):
-        basis,local_dimensions=face_model(np.eye(3),dimensions,kind)
-        if getattr(detection,'pose_corners',None) is not None:
-            plane=candidate_plane(depth,detection,k,distortion)
-            if plane is None:continue
-            _,normal,center=plane
-            xyz = intersect_plane(detection[0], normal, center, k, distortion)
-            if xyz is None:
-                continue
-            lengths=np.linalg.norm(np.roll(xyz,-1,axis=0)-xyz,axis=1)
-            measured=np.sort([(lengths[0]+lengths[2])/2,(lengths[1]+lengths[3])/2])
-            if np.any(np.abs(measured/np.sort(local_dimensions[:2])-1)>.18):continue
-        local=fit_visible_face(bgr,depth,k,distortion,local_dimensions,detection)
-        if local is None:continue
-        # Full silhouettes must agree in area as well as interior depth. This
-        # prevents a small face from fitting somewhere inside a larger object.
-        if getattr(detection,'top_edge',None) is None:
-            observed=cv2.contourArea(detection[0].astype(np.float32))
-            predicted=cv2.contourArea(local['corners'].astype(np.float32))
-            if observed<=0 or not .85< predicted/observed <1.2:continue
-        local['rotation']=local['rotation']@basis.T
-        local['face_kind']=kind
-        local['pose_source']='depth_plane_known_size_'+kind
-        if best is None or local['score']<best['score']:best=local
-    return best
 
 
 class PoseTracker:
@@ -697,7 +514,7 @@ class PoseTracker:
 
     def search_region(self,k,distortion,dimensions,stamp,shape):
         if self.failures>=2 or self.result is None or stamp-self.stamp>1.0 or stamp<=self.stamp:return None
-        result=pose_geometry(self.result['center'],self.result['rotation'],dimensions,k,distortion,face_kind=self.result.get('face_kind','broad'))
+        result=pose_geometry(self.result['center'],self.result['rotation'],dimensions,k,distortion)
         if result is None:return None
         corners=result['corners'];lo=corners.min(axis=0);hi=corners.max(axis=0)
         margin=np.maximum(35.,(hi-lo)*.4)
@@ -712,9 +529,7 @@ class PoseTracker:
         dt=stamp-self.stamp
         old=self.result
         rotation=result['rotation']
-        kind=result.get('face_kind','broad')
-        basis,_=face_model(np.eye(3),dimensions,kind)
-        symmetry=basis@np.diag([-1.,-1.,1.])@basis.T
+        symmetry = np.diag([-1., -1., 1.])
         alternatives=[rotation,rotation@symmetry]
         def angle(r):return math.acos(float(np.clip((np.trace(old['rotation'].T@r)-1)/2,-1,1)))
         rotation=min(alternatives,key=angle)
@@ -723,13 +538,12 @@ class PoseTracker:
                     or math.acos(float(np.clip((np.trace(self.pending['rotation'].T@rotation)-1)/2,-1,1)))>math.radians(20)):
                 self.pending=result;return None
             self.result=result;self.stamp=stamp;self.pending=None;return result
-        tau=.1 if result.get('edge_error',99)<3 else .2
-        alpha=1-math.exp(-dt/tau)
+        alpha=1-math.exp(-dt/.2)
         center=old['center']*(1-alpha)+result['center']*alpha
         mixed=old['rotation']*(1-alpha)+rotation*alpha
         u,_,vt=np.linalg.svd(mixed)
         rotation=u@np.diag([1.,1.,np.linalg.det(u@vt)])@vt
-        metadata={key:result[key] for key in ('score','coverage','edge_error','pose_source','face_kind') if key in result}
+        metadata={key:result[key] for key in ('pose_source',) if key in result}
         smooth=pose_geometry(center,rotation,dimensions,k,distortion,**metadata)
         self.result=smooth;self.stamp=stamp;self.pending=None
         return smooth
@@ -756,7 +570,7 @@ class Perception(Node):
             'base_frame': 'base_link', 'mount_frame': 'camera_link',
             'publish_mount_tf': True, 'mount_xyz': [0.24, -0.01, 0.55],
             'mount_rpy': [0.0, 0.0, 0.0],
-            'box_dimensions': [0.42, 0.32, 0.055],
+            'box_dimensions': [0.42, 0.24, 0.055],
             'brown_hsv_low': [0, 50, 20], 'brown_hsv_high': [40, 255, 255],
             'min_contour_area': 1200.0,
             'processing_rate_hz': 6.0,
@@ -986,29 +800,39 @@ class Perception(Node):
             if detection is None:
                 self.warn('No brown rectangular target found; check lighting and brown_hsv_low/high')
                 return
-            # Keep measured perspective edges as the anchor; the fixed-size depth
-            # fit can also recover a pose when four physical corners are unavailable.
             measurement = estimate_target(bgr, depth, k, distortion, self.dimensions,
                                      self.values['brown_hsv_low'], self.values['brown_hsv_high'],
                                      self.values['min_contour_area'], self.values['depth_tolerance'],
-                                     self.values['max_reprojection_error'], detection=detection)
+                                     self.values['max_reprojection_error'], detection=detection, warn=self.warn)
             if not hasattr(self,'tracker'):
                 self.tracker=PoseTracker()
             stamp=Perception.stamp_seconds(rgb.header)
-            previous=self.tracker.result if self.tracker.stamp is not None and 0<stamp-self.tracker.stamp<1 else None
-            result=fixed_face_fit(bgr,depth,k,distortion,self.dimensions,detection,
-                                  measurement=measurement,previous=previous)
-            if result is None and measurement is not None:
-                result=pose_geometry(measurement['center'],measurement['rotation'],self.dimensions,k,distortion,
-                                     pose_source=measurement.get('pose_source','measured_edges'))
+            result = None
+            if measurement is not None:
+                result = pose_geometry(measurement['center'], measurement['rotation'],
+                                       self.dimensions, k, distortion,
+                                       pose_source=measurement.get('pose_source', 'measured_edges'))
             appearance=getattr(detection,'appearance',None)
             if result is not None and appearance is not None:
-                brown_mask,dark_mask,scale=appearance
-                if interior_support(result['corners']*scale,brown_mask,dark_mask) is None:
+                brown_mask,scale=appearance
+                if interior_support(result['corners']*scale,brown_mask) is None:
                     result=None
             if result is None:
                 self.tracker.failures+=1
                 self.warn('Pose rejected: insufficient consistent face depth, appearance and visible boundary support')
+                return
+            try:
+                transform = self.buffer.lookup_transform(self.values['base_frame'], rgb.header.frame_id, Time.from_msg(rgb.header.stamp))
+            except TransformException as error:
+                self.warn(f'Camera point detected, but base TF unavailable: {error}')
+                return
+            # The camera-to-base rotation expresses robot vertical in camera coordinates.
+            q = transform.transform.rotation
+            up = np.array([2 * (q.x*q.z - q.w*q.y), 2 * (q.y*q.z + q.w*q.x),
+                           1 - 2 * (q.x*q.x + q.y*q.y)])
+            if abs(up @ result['rotation'][:, 1]) < math.cos(math.radians(30)):
+                self.tracker.failures += 1
+                self.warn('Pose rejected: the short brown edge must be within 30 degrees of vertical')
                 return
             result=self.tracker.update(result,stamp,self.dimensions,k,distortion)
             if result is None:
@@ -1025,11 +849,6 @@ class Perception(Node):
                 debug = self.bridge.cv2_to_compressed_imgmsg(bgr)
                 debug.header = rgb.header
                 self.debug_pub.publish(debug)
-            try:
-                transform = self.buffer.lookup_transform(self.values['base_frame'], rgb.header.frame_id, Time.from_msg(rgb.header.stamp))
-            except TransformException as error:
-                self.warn(f'Camera point detected, but base TF unavailable: {error}')
-                return
             base_point = do_transform_point(point, transform)
             base_point.header.stamp = rgb.header.stamp
             self.point_base_pub.publish(base_point)
