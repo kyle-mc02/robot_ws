@@ -76,8 +76,12 @@ def launch_setup(context):
         'velocity_smoother': [('cmd_vel', raw_velocity), ('cmd_vel_smoothed', output)],
     }
     for package, executable in servers:
+        parameters = [config]
+        if executable == 'bt_navigator':
+            parameters.append({'default_nav_to_pose_bt_xml': str(
+                Path(get_package_share_directory('motor_driver')) / 'config/outbound_waypoint.xml')})
         actions.append(Node(package=package, executable=executable, name=executable,
-                            output='screen', parameters=[config],
+                            output='screen', parameters=parameters,
                             remappings=velocity_remaps.get(executable, [])))
     actions.append(Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
                         name='lifecycle_manager_navigation', output='screen',
