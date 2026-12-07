@@ -634,7 +634,7 @@ def fit_visible_face(bgr,depth,k,distortion,dimensions,detection,measurement=Non
                          score=score,coverage=coverage,edge_error=edge_error,pose_source=source)
 
 
-def estimate_dock_face(bgr, depth, k, distortion, dimensions, hsv_low, hsv_high, prior=None):
+def estimate_dock_face(bgr, depth, k, distortion, dimensions, hsv_low, hsv_high, prior=None, accept_surface=None):
     """Find the dock's brown face and validate its footprint against aligned depth."""
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     brown = cv2.inRange(hsv, np.asarray(hsv_low, np.uint8), np.asarray(hsv_high, np.uint8))
@@ -690,6 +690,8 @@ def estimate_dock_face(bgr, depth, k, distortion, dimensions, hsv_low, hsv_high,
             normal = -normal
         rotation = face_rotation(width_axis, normal)
         surface = xyz.mean(axis=0)
+        if accept_surface is not None and not accept_surface(surface):
+            continue
         displacement = 0.0 if prior is None else float(np.linalg.norm(surface - prior))
         if displacement > 0.15:
             continue
@@ -793,6 +795,7 @@ class Perception(Node):
             'base_frame': 'base_link', 'mount_frame': 'camera_link',
             'publish_mount_tf': True, 'mount_xyz': [0.24, -0.01, 0.55],
             'mount_rpy': [0.0, 0.0, 0.0],
+            'dock_face_height': 0.55, 'dock_face_height_tolerance': 0.10,
             'box_dimensions': [0.42, 0.24, 0.055],
             'brown_hsv_low': [0, 50, 20], 'brown_hsv_high': [40, 255, 255],
             'min_contour_area': 1200.0,
@@ -815,7 +818,8 @@ class Perception(Node):
                 raise ValueError(f'Invalid {name}')
         if np.any(np.array(p['brown_hsv_low']) > p['brown_hsv_high']):
             raise ValueError('HSV lower bound must not exceed upper bound')
-        for name in ('min_contour_area', 'depth_tolerance', 'max_reprojection_error'):
+        for name in ('min_contour_area', 'depth_tolerance', 'max_reprojection_error',
+                     'dock_face_height', 'dock_face_height_tolerance'):
             if not math.isfinite(p[name]) or p[name] <= 0:
                 raise ValueError(f'{name} must be positive and finite')
         rate = p['processing_rate_hz']
@@ -1058,11 +1062,11 @@ class Perception(Node):
                 except TransformException:
                     camera_to_odom = self.buffer.lookup_transform('odom', rgb.header.frame_id, Time())
                     latest = Time.from_msg(camera_to_odom.header.stamp)
-                    if abs((latest - capture_time).nanoseconds) > 150_000_000:
+                    if abs((latest - capture_time).nanoseconds) > 250_000_000:
                         raise
                     odom_to_camera = self.buffer.lookup_transform(rgb.header.frame_id, 'odom', latest)
-            except TransformException:
-                self.warn('Dock lock waiting for camera-to-odom transform')
+            except TransformException as error:
+                self.warn(f'Dock lock waiting for camera-to-odom transform: {error}')
                 return
 
             def transform_xyz(xyz, tf):
@@ -1072,9 +1076,14 @@ class Perception(Node):
 
             anchor = self.fixed_lock.prior(stamp)
             prior = None if anchor is None else transform_xyz(anchor, odom_to_camera)
+            def at_dock_height(surface):
+                height = transform_xyz(surface, transform)[2]
+                return abs(height - self.values['dock_face_height']) <= self.values['dock_face_height_tolerance']
+
             result = estimate_dock_face(
                 bgr, depth, k, distortion, self.dimensions,
-                self.values['brown_hsv_low'], self.values['brown_hsv_high'], prior=prior)
+                self.values['brown_hsv_low'], self.values['brown_hsv_high'], prior=prior,
+                accept_surface=at_dock_height)
             if result is None:
                 self.tracker.failures += 1
                 self.warn('No consistent brown face within the dock lock region')
