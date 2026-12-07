@@ -22,6 +22,7 @@ ALIGN_ENTER = math.radians(8)
 ALIGN_EXIT = math.radians(3)
 MIN_ALIGN_CLEARANCE = 0.35
 SAVED_APPROACH_CLEARANCE = 0.75
+FINAL_ODOM_TIMEOUT = 0.60
 
 
 class AutoDock(Node):
@@ -123,7 +124,7 @@ class AutoDock(Node):
         if now - max(self.odom_time, self.phase_time) >= 1.25:
             self.finish(f'Docking stopped: odometry lost during {self.phase}')
             return
-        odom_limit = 0.30 if self.phase == 'final_approach' else 0.75
+        odom_limit = FINAL_ODOM_TIMEOUT if self.phase == 'final_approach' else 0.75
         if now - self.odom_time >= odom_limit:
             self.cmd_pub.publish(command)
             return

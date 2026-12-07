@@ -9,7 +9,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.executors import SingleThreadedExecutor
 from sensor_msgs.msg import CompressedImage, Imu, CameraInfo
-from geometry_msgs.msg import Twist, PoseStamped
+from geometry_msgs.msg import PointStamped, Twist, PoseStamped
 from visualization_msgs.msg import MarkerArray, Marker
 from std_msgs.msg import String
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
@@ -28,6 +28,7 @@ class BasestationNode(Node):
         self.bridge = CvBridge() if not self.camera_off else None
         self.state_lock = threading.Lock()
         self.latest_cv_image = None
+        self.dock_samples = []
         self.mission_status = 'Waiting for robot'
         self.route_status = ''
         self.last_route_time = float('-inf')
@@ -54,7 +55,10 @@ class BasestationNode(Node):
         self.create_subscription(String, '/mission_control', self.status_callback, 10)
         self.create_subscription(Imu, '/camera/camera/imu', self.imu_callback, video_qos)
 
-        if not self.camera_off:
+        if self.camera_off:
+            self.create_subscription(PointStamped, '/perception/point_base',
+                                     self.dock_target_callback, video_qos)
+        else:
             self.create_subscription(
                 CompressedImage, '/camera/camera/color/image_raw/compressed',
                 self.image_callback, video_qos)
@@ -68,6 +72,33 @@ class BasestationNode(Node):
 
         # Publisher for Mission Control
         self.mission_pub = self.create_publisher(String, '/mission_control', 10)
+
+    def dock_target_callback(self, msg):
+        point = msg.point
+        now = time.monotonic()
+        stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+        with self.state_lock:
+            if (msg.header.frame_id != 'base_link' or not math.isfinite(point.x)
+                    or not math.isfinite(point.y) or not 0.0 < point.x <= 1.5
+                    or abs(point.y) > 0.30 or stamp <= 0):
+                self.dock_samples.clear()
+                return
+            if self.dock_samples and stamp <= self.dock_samples[-1][1]:
+                return
+            self.dock_samples = [
+                sample for sample in self.dock_samples if now - sample[0] <= 0.7
+            ][-2:]
+            self.dock_samples.append((now, stamp, point.x, point.y))
+
+    def dock_lock(self, samples, now):
+        if len(samples) < 3 or now - samples[-1][0] >= 0.5:
+            return None
+        if samples[-1][0] - samples[0][0] < 0.15:
+            return None
+        _, _, x, y = samples[-1]
+        if any(math.hypot(x - sx, y - sy) > 0.07 for _, _, sx, sy in samples):
+            return None
+        return x, y, now - samples[-1][0]
 
     def image_callback(self, msg):
         try:
@@ -279,6 +310,10 @@ class BasestationGUI(QMainWindow):
         control_inner.addWidget(self.manual_btn)
         control_inner.addWidget(self.start_btn)
         control_inner.addWidget(self.dock_btn)
+        if self.node.camera_off:
+            self.dock_target_label = QLabel("Waiting for a confirmed dock target")
+            self.dock_target_label.setWordWrap(True)
+            control_inner.addWidget(self.dock_target_label)
         control_inner.addWidget(self.estop_btn)
         control_group.setLayout(control_inner)
         right_layout.addWidget(control_group)
@@ -318,6 +353,7 @@ class BasestationGUI(QMainWindow):
             angular_speed = self.node.angular_speed
             imu = self.node.imu
             last_imu_time = self.node.last_imu_time
+            dock_samples = tuple(self.node.dock_samples)
 
         if camera_image is not None:
             rgb_image = cv2.cvtColor(camera_image, cv2.COLOR_BGR2RGB)
@@ -328,6 +364,15 @@ class BasestationGUI(QMainWindow):
         connected = time.monotonic() - last_command_time < 1.0
         self.status_label.setText(mission_status if connected else 'Robot commands unavailable')
         self.dock_btn.setEnabled(connected)
+        if self.node.camera_off:
+            lock = self.node.dock_lock(dock_samples, time.monotonic()) if connected else None
+            if lock is None:
+                self.dock_target_label.setText("Waiting for a confirmed dock target")
+            else:
+                x, y, age = lock
+                self.dock_target_label.setText(
+                    f"Dock target locked · {x:.2f} m ahead · {y:+.2f} m lateral · received {age:.2f} s ago"
+                )
         self.dock_btn.setText("Stop Auto Dock" if mission_status == 'DOCK' else "Start Auto Dock")
         route_connected = time.monotonic() - last_route_time < 2.0
         self.route_label.setText(route_status if route_connected
