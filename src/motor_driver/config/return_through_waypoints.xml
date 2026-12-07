@@ -5,7 +5,7 @@
         <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"
                            error_code_id="{compute_path_error_code}"/>
       </RateController>
-      <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="goal_checker"
+      <FollowPath path="{path}" controller_id="FollowPathHome" goal_checker_id="home_goal_checker"
                   error_code_id="{follow_path_error_code}"/>
     </PipelineSequence>
   </BehaviorTree>

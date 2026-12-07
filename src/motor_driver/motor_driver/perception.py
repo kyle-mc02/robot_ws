@@ -751,6 +751,9 @@ class Perception(Node):
         self.latest_rgb = None
         self.latest_depth = None
         self.depth_history = deque(maxlen=8)
+        self.rgb_history = deque(maxlen=8)
+        self.last_paired_rgb = float('-inf')
+        self.last_paired_depth = float('-inf')
         self.camera_info = None
         self.rgb_sub = self.create_subscription(CompressedImage, p['rgb_topic'], self.rgb_callback, qos_profile_sensor_data)
         self.depth_sub = self.create_subscription(Image, p['depth_topic'], self.depth_callback, qos_profile_sensor_data)
@@ -765,6 +768,7 @@ class Perception(Node):
 
     def rgb_callback(self, rgb):
         self.latest_rgb = rgb
+        self.rgb_history.append(rgb)
 
     def depth_callback(self, depth):
         self.latest_depth = depth
@@ -808,17 +812,35 @@ class Perception(Node):
         point = PointStamped(header=header, point=Point(x=float(xyz[0]), y=float(xyz[1]), z=float(xyz[2])))
         self.depth_base_pub.publish(do_transform_point(point, transform))
 
+    def matching_frames(self):
+        now = self.get_clock().now().nanoseconds / 1e9
+        for rgb in reversed(self.rgb_history):
+            stamp = self.stamp_seconds(rgb.header)
+            if stamp <= self.last_paired_rgb or not 0.0 <= now - stamp <= 0.35:
+                continue
+            candidates = (
+                depth for depth in self.depth_history
+                if depth.header.frame_id == rgb.header.frame_id
+                and self.stamp_seconds(depth.header) > self.last_paired_depth
+                and 0.0 <= now - self.stamp_seconds(depth.header) <= 0.35
+            )
+            depth = min(candidates, key=lambda frame: abs(self.stamp_seconds(frame.header) - stamp),
+                        default=None)
+            if depth is not None and abs(self.stamp_seconds(depth.header) - stamp) <= 0.1:
+                self.last_paired_rgb = stamp
+                self.last_paired_depth = self.stamp_seconds(depth.header)
+                return rgb, depth
+        return None
+
     def process_latest(self):
-        rgb, self.latest_rgb = self.latest_rgb, None
+        pair = self.matching_frames()
+        rgb, candidate_depth = pair if pair is not None else (self.latest_rgb, None)
+        self.latest_rgb = None
         if rgb is None:
             return
         try:
             bgr = self.bridge.compressed_imgmsg_to_cv2(rgb, 'bgr8')
-            depth_image=None
-            stamp = self.stamp_seconds(rgb.header)
-            candidate_depth = min(
-                (frame for frame in self.depth_history if frame.header.frame_id == rgb.header.frame_id),
-                key=lambda frame: abs(self.stamp_seconds(frame.header) - stamp), default=None)
+            depth_image = None
             if (candidate_depth is not None and candidate_depth.header.frame_id==rgb.header.frame_id
                     and abs(self.stamp_seconds(candidate_depth.header)-self.stamp_seconds(rgb.header))<=.1
                     and (candidate_depth.width,candidate_depth.height)==(bgr.shape[1],bgr.shape[0])):

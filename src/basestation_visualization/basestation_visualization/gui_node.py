@@ -79,7 +79,7 @@ class BasestationNode(Node):
         stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
         with self.state_lock:
             if (msg.header.frame_id != 'base_link' or not math.isfinite(point.x)
-                    or not math.isfinite(point.y) or not 0.0 < point.x <= 1.5
+                    or not math.isfinite(point.y) or not 0.0 < point.x <= 2.0
                     or abs(point.y) > 0.30 or stamp <= 0):
                 self.dock_samples.clear()
                 return

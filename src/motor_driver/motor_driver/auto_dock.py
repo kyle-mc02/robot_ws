@@ -23,6 +23,7 @@ ALIGN_EXIT = math.radians(3)
 MIN_ALIGN_CLEARANCE = 0.35
 SAVED_APPROACH_CLEARANCE = 0.75
 FINAL_ODOM_TIMEOUT = 0.60
+DOCK_STOP_CLEARANCE = 0.15
 
 
 class AutoDock(Node):
@@ -172,10 +173,10 @@ class AutoDock(Node):
             if abs(lateral) > 0.06 or clearance > SAVED_APPROACH_CLEARANCE + 0.08:
                 self.finish('Docking stopped: saved target outside the straight approach corridor')
                 return
-            if self.depth and now - self.depth[1] < 0.25 and self.depth[0] - self.front_offset <= 0.20:
+            if self.depth and now - self.depth[1] < 0.25 and self.depth[0] - self.front_offset <= DOCK_STOP_CLEARANCE:
                 self.enter('pause')
                 return
-            if clearance <= 0.20:
+            if clearance <= DOCK_STOP_CLEARANCE:
                 self.enter('pause')
                 return
             command.linear.x = 0.06
