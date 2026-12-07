@@ -158,6 +158,11 @@ class WaypointReturn(Node):
             self.message = 'Enable Nav2 Commands first'
             return GoalResponse.REJECT
         if goal.pose.header.frame_id != 'map' or not self.client.server_is_ready():
+            self.message = 'Outbound needs a map-frame goal and a ready Nav2 action server'
+            return GoalResponse.REJECT
+        if self.drive_enabled and self.current_pose() is None:
+            self.message = 'Outbound needs a fresh map-to-base_link transform'
+            self.get_logger().warning(self.message)
             return GoalResponse.REJECT
         # Reserve the mission before scheduling execution so a second request cannot race it.
         self.operation = 'outbound'
@@ -210,7 +215,9 @@ class WaypointReturn(Node):
                 status, result = await self.run_action(
                     self.client, goal.request, lambda feedback: goal.publish_feedback(feedback.feedback))
                 if status != GoalStatus.STATUS_SUCCEEDED:
-                    self.message = 'Outbound goal stopped or failed'
+                    detail = getattr(result, 'error_msg', '') or f'action status {status}'
+                    self.message = f'Outbound goal stopped or failed: {detail}'
+                    self.get_logger().warning(self.message)
             if goal.is_cancel_requested:
                 goal.canceled()
                 self.message = 'Outbound goal canceled'
