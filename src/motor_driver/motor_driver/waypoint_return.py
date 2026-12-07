@@ -39,8 +39,9 @@ class WaypointReturn(Node):
         self.listener = TransformListener(self.buffer, self)
         self.client = ActionClient(self, NavigateToPose, '/navigate_to_pose')
         self.spin_client = ActionClient(self, Spin, '/spin')
-        self.return_tree = str(Path(get_package_share_directory('motor_driver')) /
-                               'config/return_through_waypoints.xml')
+        config = Path(get_package_share_directory('motor_driver')) / 'config'
+        self.return_tree = str(config / 'return_intermediate_waypoint.xml')
+        self.home_tree = str(config / 'return_through_waypoints.xml')
         self.server = ActionServer(
             self, NavigateToPose, '/live_waypoint', self.execute_outbound,
             goal_callback=self.accept_outbound, cancel_callback=self.cancel_outbound)
@@ -306,7 +307,8 @@ class WaypointReturn(Node):
                 self.message = f'Return leg {leg}/{self.return_total} to ({p.x:.2f}, {p.y:.2f})'
                 self.publish_status()
                 self.get_logger().info(self.message)
-                request = NavigateToPose.Goal(pose=target, behavior_tree=self.return_tree)
+                tree = self.home_tree if len(self.return_poses) == 1 else self.return_tree
+                request = NavigateToPose.Goal(pose=target, behavior_tree=tree)
                 status, result = await self.run_action(self.client, request)
                 if status != GoalStatus.STATUS_SUCCEEDED or self.stop_requested:
                     detail = getattr(result, 'error_msg', '') or f'action status {status}'

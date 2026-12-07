@@ -62,7 +62,7 @@ controller_server:
     min_y_velocity_threshold: 0.001
     min_theta_velocity_threshold: 0.001
     progress_checker_plugins: [progress_checker]
-    goal_checker_plugins: [goal_checker]
+    goal_checker_plugins: [goal_checker, return_intermediate_checker]
     controller_plugins: [FollowPath]
     progress_checker:
       plugin: nav2_controller::PoseProgressChecker
@@ -74,6 +74,11 @@ controller_server:
       xy_goal_tolerance: 0.2
       yaw_goal_tolerance: 0.08726646
       stateful: true
+    return_intermediate_checker:
+      plugin: nav2_controller::SimpleGoalChecker
+      xy_goal_tolerance: 0.35
+      yaw_goal_tolerance: 3.15
+      stateful: false
     FollowPath:
       plugin: dwb_core::DWBLocalPlanner
       debug_trajectory_details: false

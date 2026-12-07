@@ -180,7 +180,7 @@ class AutoDock(Node):
                 return
             command.linear.x = 0.06
         elif self.phase == 'pause':
-            if now - self.phase_time >= 0.5:
+            if now - self.phase_time >= 5.0:
                 self.enter('reverse')
                 return
         else:
@@ -188,7 +188,7 @@ class AutoDock(Node):
             start_x, start_y, start_yaw = self.origin
             travel = (x - start_x) * math.cos(start_yaw) + (y - start_y) * math.sin(start_yaw)
             if self.phase == 'reverse':
-                if travel <= -1.0:
+                if travel <= -0.50:
                     self.enter('turn')
                     return
                 command.linear.x = DOCK_REVERSE_SPEED
@@ -196,14 +196,9 @@ class AutoDock(Node):
                 delta = yaw - start_yaw
                 angle = math.atan2(math.sin(delta), math.cos(delta))
                 if abs(angle) >= math.pi - math.radians(3):
-                    self.enter('forward')
-                    return
-                command.angular.z = DOCK_TURN_SPEED
-            else:
-                if travel >= 1.0:
                     self.finish('Docking return complete', completed=True)
                     return
-                command.linear.x = DOCK_FORWARD_SPEED
+                command.angular.z = DOCK_TURN_SPEED
         self.cmd_pub.publish(command)
 
 
