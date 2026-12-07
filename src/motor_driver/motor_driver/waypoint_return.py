@@ -123,7 +123,7 @@ class WaypointReturn(Node):
 
     def control(self, msg):
         command = msg.data
-        if command in ('MANUAL', 'ESTOP', 'STATE:MANUAL', 'STATE:ESTOP'):
+        if command in ('MANUAL', 'ESTOP', 'DOCK', 'STATE:MANUAL', 'STATE:ESTOP', 'STATE:DOCK'):
             mode = command.split(':')[-1]
             # Preview can plan while the router holds ESTOP. Explicit stop commands still cancel it.
             if self.operation and (command == mode or (self.drive_enabled and self.mode == 'NAV2')):
@@ -142,8 +142,14 @@ class WaypointReturn(Node):
             self.return_poses = None
             self.message = 'Home set. Click one Nav2 Goal at a time'
             self.publish_markers()
-        elif command == 'RETURN_HOME' and self.operation is None:
-            self.start_return()
+        elif command == 'RETURN_HOME':
+            if self.operation is not None:
+                self.message = f'Return unavailable while {self.operation} is in progress'
+                self.get_logger().warning(self.message)
+            else:
+                self.start_return()
+                if self.operation is None:
+                    self.get_logger().warning(self.message)
 
     def accept_outbound(self, goal):
         if self.operation or self.return_poses is not None:

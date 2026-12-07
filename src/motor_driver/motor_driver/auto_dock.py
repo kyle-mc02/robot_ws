@@ -8,6 +8,9 @@ from geometry_msgs.msg import PointStamped, Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from tf2_geometry_msgs import do_transform_point
+from tf2_ros import Buffer, TransformException, TransformListener
 from std_msgs.msg import String
 
 
@@ -33,6 +36,10 @@ class AutoDock(Node):
         self.create_subscription(Odometry, '/odom', self.odom_callback, qos_profile_sensor_data)
         self.create_subscription(PointStamped, '/perception/dock_depth', self.depth_callback,
                                  qos_profile_sensor_data)
+        self.dock_pub = self.create_publisher(PointStamped, '/docking/saved_target', 10)
+        self.buffer = Buffer()
+        self.listener = TransformListener(self.buffer, self)
+        self.saved_target = None
         self.depth = None
         self.target = None
         self.odom = None
@@ -42,7 +49,7 @@ class AutoDock(Node):
 
     def control_callback(self, msg):
         if msg.data == 'DOCK':
-            self.target = None
+            self.target = self.saved_target = self.depth = None
             self.enter('approach')
         elif msg.data in ('ESTOP', 'MANUAL', 'NAV2'):
             self.phase = 'idle'
@@ -51,8 +58,11 @@ class AutoDock(Node):
     def target_callback(self, msg):
         x, y = msg.point.x, msg.point.y
         if msg.header.frame_id == 'base_link' and math.isfinite(x) and math.isfinite(y):
-            self.target = (x, y)
-            self.target_time = time.monotonic()
+            stamp = Time.from_msg(msg.header.stamp)
+            age = (self.get_clock().now() - stamp).nanoseconds / 1e9
+            if 0.0 <= age < 0.5:
+                self.target = msg
+                self.target_time = time.monotonic() - age
 
     def depth_callback(self, msg):
         stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
@@ -60,14 +70,33 @@ class AutoDock(Node):
         if msg.header.frame_id == 'base_link' and 0.0 <= age < 0.35 and math.isfinite(msg.point.x):
             self.depth = (msg.point.x, time.monotonic() - age)
 
+    def save_target(self):
+        target = self.target
+        stamp = Time.from_msg(target.header.stamp)
+        try:
+            transform = self.buffer.lookup_transform('odom', target.header.frame_id, stamp)
+        except TransformException:
+            return False
+        point = do_transform_point(target, transform)
+        self.saved_target = (point.point.x, point.point.y)
+        try:
+            transform = self.buffer.lookup_transform('map', 'odom', stamp)
+            point.header.stamp = target.header.stamp
+            self.dock_pub.publish(do_transform_point(point, transform))
+        except TransformException:
+            self.dock_pub.publish(point)
+        return True
+
     def odom_callback(self, msg):
         if msg.header.frame_id != 'odom' or msg.child_frame_id != 'base_link':
             return
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y**2 + q.z**2))
         if all(math.isfinite(value) for value in (p.x, p.y, yaw)):
-            self.odom = (p.x, p.y, yaw)
-            self.odom_time = time.monotonic()
+            age = (self.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds / 1e9
+            if 0.0 <= age < 0.75:
+                self.odom = (p.x, p.y, yaw)
+                self.odom_time = time.monotonic() - age
 
     def enter(self, phase):
         self.phase = phase
@@ -76,10 +105,10 @@ class AutoDock(Node):
         self.approach_aligned = False
         self.cmd_pub.publish(Twist())
 
-    def finish(self, reason):
+    def finish(self, reason, *, completed=False):
         self.get_logger().info(reason)
         self.enter('idle')
-        self.mission_pub.publish(String(data='ESTOP'))
+        self.mission_pub.publish(String(data='NAV2' if completed else 'ESTOP'))
 
     def tick(self):
         if self.phase == 'idle':
@@ -93,12 +122,13 @@ class AutoDock(Node):
         if now - max(self.odom_time, self.phase_time) >= 1.25:
             self.finish(f'Docking stopped: odometry lost during {self.phase}')
             return
-        if now - self.odom_time >= 0.75:
+        odom_limit = 0.30 if self.phase == 'final_approach' else 0.75
+        if now - self.odom_time >= odom_limit:
             self.cmd_pub.publish(command)
             return
         if self.phase == 'approach':
             if self.target and now - self.target_time < 0.5:
-                x, y = self.target
+                x, y = self.target.point.x, self.target.point.y
                 clearance = x - self.front_offset
                 if x <= 0.0:
                     self.finish('Docking stopped: target is behind the robot')
@@ -110,7 +140,7 @@ class AutoDock(Node):
                     self.approach_aligned = True
 
                 if clearance <= MIN_ALIGN_CLEARANCE and self.approach_aligned and abs(y) <= 0.05:
-                    if self.depth and now - self.depth[1] < 0.25 and abs(self.depth[0] - x) <= 0.08:
+                    if self.save_target():
                         self.enter('final_approach')
                     return
                 if clearance <= MIN_ALIGN_CLEARANCE and abs(y) > 0.05:
@@ -129,18 +159,20 @@ class AutoDock(Node):
             else:
                 self.approach_aligned = False
         elif self.phase == 'final_approach':
-            if self.depth and now - self.depth[1] < 0.25:
-                clearance = self.depth[0] - self.front_offset
-                if clearance <= 0.20:
-                    self.enter('pause')
-                    return
-                if clearance > MIN_ALIGN_CLEARANCE + 0.08:
-                    self.finish('Docking stopped: final depth moved outside the approach window')
-                    return
-                command.linear.x = 0.06
-            elif now - max(self.phase_time, self.depth[1] if self.depth else 0.0) >= 1.0:
-                self.finish('Docking stopped: final depth lost')
+            x, y, yaw = self.odom
+            dx, dy = self.saved_target[0] - x, self.saved_target[1] - y
+            clearance = dx * math.cos(yaw) + dy * math.sin(yaw) - self.front_offset
+            lateral = -dx * math.sin(yaw) + dy * math.cos(yaw)
+            if abs(lateral) > 0.06 or clearance > MIN_ALIGN_CLEARANCE + 0.08:
+                self.finish('Docking stopped: saved target outside the straight approach corridor')
                 return
+            if self.depth and now - self.depth[1] < 0.25 and self.depth[0] - self.front_offset <= 0.20:
+                self.enter('pause')
+                return
+            if clearance <= 0.20:
+                self.enter('pause')
+                return
+            command.linear.x = 0.06
         elif self.phase == 'pause':
             if now - self.phase_time >= 0.5:
                 self.enter('reverse')
@@ -163,7 +195,7 @@ class AutoDock(Node):
                 command.angular.z = DOCK_TURN_SPEED
             else:
                 if travel >= 1.0:
-                    self.finish('Docking return complete')
+                    self.finish('Docking return complete', completed=True)
                     return
                 command.linear.x = DOCK_FORWARD_SPEED
         self.cmd_pub.publish(command)
