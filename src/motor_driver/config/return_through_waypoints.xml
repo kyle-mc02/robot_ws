@@ -1,12 +1,9 @@
-<root BTCPP_format="4" main_tree_to_execute="ReturnThroughWaypoints">
-  <BehaviorTree ID="ReturnThroughWaypoints">
+<root BTCPP_format="4" main_tree_to_execute="ReturnWaypoint">
+  <BehaviorTree ID="ReturnWaypoint">
     <PipelineSequence>
       <RateController hz="1.0">
-        <Sequence>
-          <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.25"/>
-          <ComputePathThroughPoses goals="{goals}" path="{path}" planner_id="GridBased"
-                                   error_code_id="{compute_path_error_code}"/>
-        </Sequence>
+        <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"
+                           error_code_id="{compute_path_error_code}"/>
       </RateController>
       <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="goal_checker"
                   error_code_id="{follow_path_error_code}"/>

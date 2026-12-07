@@ -6,7 +6,7 @@ from pathlib import Path
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped
-from nav2_msgs.action import NavigateThroughPoses, NavigateToPose, Spin
+from nav2_msgs.action import NavigateToPose, Spin
 from nav_msgs.msg import Path as PlannedPath
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
@@ -39,7 +39,6 @@ class WaypointReturn(Node):
         self.listener = TransformListener(self.buffer, self)
         self.client = ActionClient(self, NavigateToPose, '/navigate_to_pose')
         self.spin_client = ActionClient(self, Spin, '/spin')
-        self.return_client = ActionClient(self, NavigateThroughPoses, '/navigate_through_poses')
         self.return_tree = str(Path(get_package_share_directory('motor_driver')) /
                                'config/return_through_waypoints.xml')
         self.server = ActionServer(
@@ -194,8 +193,7 @@ class WaypointReturn(Node):
         finally:
             self.active_goal = None
 
-    def outbound_heading_error(self, target):
-        current = self.current_pose()
+    def outbound_heading_error(self, target, current):
         if current is None:
             return 'Goal heading unverified. Live-map pose unavailable'
         delta = pose_yaw(target) - pose_yaw(current)
@@ -210,7 +208,7 @@ class WaypointReturn(Node):
         self.outbound_plan = None
         try:
             status, result = GoalStatus.STATUS_ABORTED, None
-            if self.history or await self.align_for_departure(goal.request.pose, 'Outbound'):
+            if await self.align_for_departure(goal.request.pose, 'Outbound'):
                 self.message = 'Driving to outbound goal'
                 status, result = await self.run_action(
                     self.client, goal.request, lambda feedback: goal.publish_feedback(feedback.feedback))
@@ -222,14 +220,15 @@ class WaypointReturn(Node):
                 goal.canceled()
                 self.message = 'Outbound goal canceled'
             elif status == GoalStatus.STATUS_SUCCEEDED and not self.stop_requested:
-                heading_error = self.outbound_heading_error(goal.request.pose)
+                reached = self.current_pose()
+                heading_error = self.outbound_heading_error(goal.request.pose, reached)
                 if heading_error is not None:
                     self.message = heading_error
                     goal.abort()
                     return result if result is not None else NavigateToPose.Result()
                 goal.succeed()
                 if self.home is not None:
-                    self.history.append(deepcopy(goal.request.pose))
+                    self.history.append(reached)
                     if self.outbound_plan is not None:
                         self.completed_plans.append(self.outbound_plan)
                     self.publish_markers()
@@ -262,7 +261,7 @@ class WaypointReturn(Node):
         if self.return_poses == []:
             self.message = 'Return complete. Set Home for a new route'
             return
-        if not self.return_client.server_is_ready():
+        if not self.client.server_is_ready():
             self.message = 'Return unavailable. Nav2 return action server is unavailable'
             return
         current = self.current_pose()
@@ -295,31 +294,28 @@ class WaypointReturn(Node):
             return False
         return True
 
-    def update_return_progress(self, feedback):
-        remaining = feedback.feedback.number_of_poses_remaining
-        if 0 < remaining <= len(self.return_poses):
-            # Nav2's tree retains the final home goal until the action succeeds.
-            del self.return_poses[:len(self.return_poses) - remaining]
-            leg = self.return_total - remaining + 1
-            self.message = f'Return leg {leg}/{self.return_total}'
-
     async def execute_return(self):
         try:
-            if not await self.align_for_departure(self.return_poses[0], 'Return'):
-                return
-            leg = self.return_total - len(self.return_poses) + 1
-            self.message = f'Return leg {leg}/{self.return_total}'
-            poses = deepcopy(self.return_poses)
-            stamp = self.get_clock().now().to_msg()
-            for pose in poses:
-                pose.header.stamp = stamp
-            request = NavigateThroughPoses.Goal(poses=poses, behavior_tree=self.return_tree)
-            status, _ = await self.run_action(self.return_client, request, self.update_return_progress)
-            if status == GoalStatus.STATUS_SUCCEEDED and not self.stop_requested:
-                self.return_poses.clear()
+            while self.return_poses and not self.stop_requested:
+                if not await self.align_for_departure(self.return_poses[0], 'Return'):
+                    return
+                leg = self.return_total - len(self.return_poses) + 1
+                target = deepcopy(self.return_poses[0])
+                target.header.stamp = self.get_clock().now().to_msg()
+                p = target.pose.position
+                self.message = f'Return leg {leg}/{self.return_total} to ({p.x:.2f}, {p.y:.2f})'
+                self.publish_status()
+                self.get_logger().info(self.message)
+                request = NavigateToPose.Goal(pose=target, behavior_tree=self.return_tree)
+                status, result = await self.run_action(self.client, request)
+                if status != GoalStatus.STATUS_SUCCEEDED or self.stop_requested:
+                    detail = getattr(result, 'error_msg', '') or f'action status {status}'
+                    self.message = f'Return leg {leg}/{self.return_total} stopped: {detail}'
+                    self.get_logger().warning(self.message)
+                    return
+                self.return_poses.pop(0)
+            if not self.return_poses:
                 self.message = 'Home reached'
-            else:
-                self.message = 'Return stopped or failed. Retry to resume'
         except Exception as error:
             self.get_logger().error(f'Return action failed: {error}')
             self.message = 'Return action failed. Retry to resume'
@@ -334,17 +330,17 @@ def pose_yaw(pose):
 
 
 def turnaround_angle(current, target):
-    """Commit to one turn direction when the first target is almost directly behind."""
+    """Face distant goals behind the robot before starting path following."""
     dx = target.pose.position.x - current.pose.position.x
     dy = target.pose.position.y - current.pose.position.y
-    if math.hypot(dx, dy) <= 0.20:
+    if math.hypot(dx, dy) <= 0.45:
         return 0.0
     yaw = pose_yaw(current)
     heading_error = math.atan2(dy, dx) - yaw
     turn = math.atan2(math.sin(heading_error), math.cos(heading_error))
-    if abs(turn) < math.radians(165):
+    if abs(turn) < math.radians(120):
         return 0.0
-    return turn % math.tau
+    return turn % math.tau if abs(turn) >= math.radians(165) else turn
 
 
 def return_route(home, history, current):

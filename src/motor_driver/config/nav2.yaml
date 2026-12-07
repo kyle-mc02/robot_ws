@@ -101,8 +101,12 @@ controller_server:
       trans_stopped_velocity: 0.01
       short_circuit_trajectory_evaluation: true
       stateful: true
-      critics: [RotateToGoal, Oscillation, BaseObstacle, GoalAlign, PathAlign, PathDist, GoalDist]
+      critics: [RotateToGoal, Oscillation, BaseObstacle, PreferForward, GoalAlign, PathAlign, PathDist, GoalDist]
       BaseObstacle.scale: 0.05
+      PreferForward.scale: 8.0
+      PreferForward.penalty: 1.0
+      PreferForward.strafe_x: 0.0
+      PreferForward.theta_scale: 0.0
       PathAlign.scale: 32.0
       GoalAlign.scale: 24.0
       PathAlign.forward_point_distance: 0.1
