@@ -43,6 +43,18 @@ def bounded_request(target, measured, gain, correction, limit, dt):
     return direction * max(0.0, min(limit, request)), correction
 
 
+def limit_track_output(linear, angular, limit, *, prioritize_turn):
+    """Keep both track requests inside the motor limit."""
+    if prioritize_turn:
+        angular_limit = limit / 0.22
+        angular = max(-angular_limit, min(angular_limit, angular))
+        linear_limit = max(0.0, limit - 0.22 * abs(angular))
+        return max(-linear_limit, min(linear_limit, linear)), angular
+
+    scale = max(1.0, (abs(linear) + 0.22 * abs(angular)) / limit)
+    return linear / scale, angular / scale
+
+
 class CommandRouter(Node):
     def __init__(self):
         super().__init__('command_router')
@@ -158,14 +170,15 @@ class CommandRouter(Node):
         if (self.mode == 'DOCK' and 0.0 < velocity <= 0.06 and yaw_rate == 0.0
                 and abs(self.measured[0]) < 0.015 and abs(self.measured[1]) < 0.02):
             forward = max(forward, DOCK_CRAWL_START_REQUEST)
-        # Limit both tracks together to preserve the requested curvature.
-        scale = max(1.0, (abs(forward) + 0.22 * abs(turn)) / limit)
-        if scale > 1.0:
+        linear, angular = limit_track_output(
+            forward, turn, limit, prioritize_turn=self.mode == 'NAV2')
+        if abs(linear) < abs(forward):
             forward_correction = min(forward_correction, self.correction[0])
+        if abs(angular) < abs(turn):
             turn_correction = min(turn_correction, self.correction[1])
         self.correction = (forward_correction, turn_correction)
-        self.output.linear.x = forward / scale
-        self.output.angular.z = turn / scale
+        self.output.linear.x = linear
+        self.output.angular.z = angular
         self.processed_stamp = self.odom_stamp
         return self.output
 
@@ -186,9 +199,8 @@ class CommandRouter(Node):
             limit = self.track_limit(now, odom_fresh)
             output = self.track_velocity(odom_fresh, limit)
             # A cached command must also obey the lower cap when eligibility ends.
-            scale = max(1.0, (abs(output.linear.x) + 0.22 * abs(output.angular.z)) / limit)
-            output.linear.x /= scale
-            output.angular.z /= scale
+            output.linear.x, output.angular.z = limit_track_output(
+                output.linear.x, output.angular.z, limit, prioritize_turn=self.mode == 'NAV2')
             self.pub.publish(output)
         self.status.publish(String(data='STATE:' + self.mode))
 
