@@ -81,8 +81,8 @@ controller_server:
       stateful: false
     home_goal_checker:
       plugin: nav2_controller::SimpleGoalChecker
-      xy_goal_tolerance: 0.15
-      yaw_goal_tolerance: 0.08726646
+      xy_goal_tolerance: 0.20
+      yaw_goal_tolerance: 0.0523598776
       stateful: true
     FollowPath:
       plugin: dwb_core::DWBLocalPlanner
@@ -152,8 +152,8 @@ controller_server:
       linear_granularity: 0.025
       angular_granularity: 0.025
       transform_tolerance: 0.3
-      # Enter rotation-only mode inside the 15 cm Home goal checker window.
-      xy_goal_tolerance: 0.12
+      # Begin final heading alignment at the home goal checker's position tolerance.
+      xy_goal_tolerance: 0.20
       trans_stopped_velocity: 0.01
       short_circuit_trajectory_evaluation: true
       stateful: true
