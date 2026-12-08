@@ -148,6 +148,9 @@ class AutoDock(Node):
                     if self.save_target():
                         self.get_logger().info(f'Saved dock target at {clearance:.2f} m clearance')
                         self.enter('final_approach')
+                    else:
+                        # Wait stopped while the camera-stamped target's odom TF catches up.
+                        self.cmd_pub.publish(command)
                     return
                 if clearance <= MIN_ALIGN_CLEARANCE and abs(y) > 0.05:
                     self.finish("Docking stopped: target off center in final approach")

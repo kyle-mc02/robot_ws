@@ -1,4 +1,4 @@
-"""Build a fresh full-cloud LiDAR map while running Nav2."""
+"""Run Nav2 and live LiDAR mapping with optional robot and docking bringup."""
 from datetime import datetime
 from pathlib import Path
 import math
@@ -25,8 +25,9 @@ def launch_setup(context):
         raise ValueError('lidar_height must be positive and lidar_yaw finite')
     actions = []
     if value('start_robot') == 'true':
-        actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(
-            str(share / 'launch/robot_startup.launch.py'))))
+        actions.append(IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(share / 'launch/robot_startup.launch.py')),
+            launch_arguments={'enable_docking': value('enable_docking')}.items()))
     if value('publish_lidar_tf') == 'true':
         actions.append(Node(package='tf2_ros', executable='static_transform_publisher',
                             name='lidar_mount_tf', arguments=[
@@ -48,7 +49,7 @@ def launch_setup(context):
              output='screen', parameters=[params],
              # ICP selects whichever input arrives first. Reserve /scan for the Nav2 obstacle layers.
              remappings=[('scan_cloud', value('lidar_topic')),
-                         ('scan', '~/unused_scan')]),
+                         ('scan', '~/unused_scan'), ('odom', '/odom')]),
         Node(package='pointcloud_to_laserscan', executable='pointcloud_to_laserscan_node',
              name='scan_converter', output='screen', parameters=[config],
              remappings=[('cloud_in', value('lidar_topic')), ('scan', '/scan')]),
@@ -92,7 +93,10 @@ def launch_setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument('start_robot', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('start_robot', default_value='false', choices=['true', 'false'],
+                              description='Start robot hardware and camera locally. Leave off with separate robot bringup.'),
+        DeclareLaunchArgument('enable_docking', default_value='true', choices=['true', 'false'],
+                              description='Enable perception and auto-docking when starting robot hardware here.'),
         DeclareLaunchArgument('drive_enabled', default_value='false', choices=['true', 'false'],
                               description='Forward Nav2 output to the router; GUI Nav2 mode also required.'),
         DeclareLaunchArgument('lidar_topic', default_value='/velodyne_points'),

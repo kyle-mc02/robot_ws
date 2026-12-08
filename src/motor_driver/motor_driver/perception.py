@@ -440,7 +440,10 @@ class Perception(Node):
         except TransformException:
             return
         point = PointStamped(header=header, point=Point(x=float(xyz[0]), y=float(xyz[1]), z=float(xyz[2])))
-        self.depth_base_pub.publish(do_transform_point(point, transform))
+        base_point = do_transform_point(point, transform)
+        # AutoDock checks sensor age. The static camera transform has its own stamp.
+        base_point.header.stamp = header.stamp
+        self.depth_base_pub.publish(base_point)
 
     def matching_frames(self):
         """Newest RGB frame with an aligned depth frame within 0.1 s, both fresh."""
