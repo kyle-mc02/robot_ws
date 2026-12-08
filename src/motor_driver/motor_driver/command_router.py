@@ -24,6 +24,8 @@ DOCK_CRAWL_START_REQUEST = 0.016
 # Bound the nominal track request sent to the driver. These correspond to
 # approximately 122 PWM per side in autonomy.
 AUTONOMOUS_TRACK_LIMIT = 0.038
+STRAIGHT_TRACK_LIMIT = 0.042
+STRAIGHT_TRAVEL_CONFIRMATION = 0.5
 ODOM_FRESHNESS = 0.3
 ODOM_TIMEOUT = 0.75
 
@@ -49,6 +51,7 @@ class CommandRouter(Node):
         self.received = float('-inf')
         self.odom_received = float('-inf')
         self.odom_stamp = None
+        self.straight_since = None
         self.reset_feedback()
         self.pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.status = self.create_publisher(String, '/mission_control', 10)
@@ -90,6 +93,7 @@ class CommandRouter(Node):
     def select(self, msg):
         if msg.data in ('MANUAL', 'NAV2', 'DOCK', 'ESTOP'):
             self.mode = msg.data
+            self.straight_since = None
             self.command = Twist()
             self.received = float('-inf')
             self.reset_feedback()
@@ -100,13 +104,30 @@ class CommandRouter(Node):
             self.command = msg
             self.received = time.monotonic()
 
-    def track_velocity(self, odom_fresh):
+    def track_limit(self, now, odom_fresh):
+        # Home commands are capped below 0.25 m/s by FollowPathHome.
+        straight = (
+            odom_fresh and self.mode == 'NAV2'
+            and self.command.linear.x >= 0.25
+            and abs(self.command.angular.z) <= 0.10
+            and self.measured[0] >= 0.12
+            and abs(self.measured[1]) <= 0.12
+        )
+        if not straight:
+            self.straight_since = None
+            return AUTONOMOUS_TRACK_LIMIT
+        if self.straight_since is None:
+            self.straight_since = now
+        if now - self.straight_since < STRAIGHT_TRAVEL_CONFIRMATION:
+            return AUTONOMOUS_TRACK_LIMIT
+        return STRAIGHT_TRACK_LIMIT
+
+    def track_velocity(self, odom_fresh, limit):
         velocity, yaw_rate = self.command.linear.x, self.command.angular.z
         if not all(math.isfinite(value) for value in (velocity, yaw_rate)):
             self.reset_feedback()
             return self.output
 
-        limit = AUTONOMOUS_TRACK_LIMIT
         reverse = abs(DOCK_REVERSE_SPEED) if self.mode == 'DOCK' else NAV2_MAX_REVERSE
         linear_limit = NAV2_MAX_FORWARD if velocity >= 0.0 else reverse
         scale = max(1.0, abs(velocity) / linear_limit, abs(yaw_rate) / NAV2_MAX_YAW_RATE)
@@ -150,15 +171,24 @@ class CommandRouter(Node):
     def tick(self):
         now = time.monotonic()
         if self.mode == 'ESTOP' or now - self.received >= 0.3:
+            self.straight_since = None
             self.reset_feedback()
             self.pub.publish(Twist())
         elif self.mode == 'MANUAL':
             self.pub.publish(self.command)
         elif now - self.odom_received >= ODOM_TIMEOUT:
+            self.straight_since = None
             self.reset_feedback()
             self.pub.publish(Twist())
         else:
-            self.pub.publish(self.track_velocity(now - self.odom_received < ODOM_FRESHNESS))
+            odom_fresh = now - self.odom_received < ODOM_FRESHNESS
+            limit = self.track_limit(now, odom_fresh)
+            output = self.track_velocity(odom_fresh, limit)
+            # A cached command must also obey the lower cap when eligibility ends.
+            scale = max(1.0, (abs(output.linear.x) + 0.22 * abs(output.angular.z)) / limit)
+            output.linear.x /= scale
+            output.angular.z /= scale
+            self.pub.publish(output)
         self.status.publish(String(data='STATE:' + self.mode))
 
 
