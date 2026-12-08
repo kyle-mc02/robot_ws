@@ -23,6 +23,7 @@ ALIGN_EXIT = math.radians(3)
 MIN_ALIGN_CLEARANCE = 0.35
 SAVED_APPROACH_CLEARANCE = 0.75
 FINAL_ODOM_TIMEOUT = 0.60
+ODOM_RECOVERY_TIMEOUT = 4.0
 DOCK_STOP_CLEARANCE = 0.15
 TARGET_REACQUIRE_TIMEOUT = 12.0
 
@@ -124,7 +125,8 @@ class AutoDock(Node):
         if now - self.phase_time > 45.0:
             self.finish(f'Docking timed out during {self.phase}')
             return
-        if now - max(self.odom_time, self.phase_time) >= 1.25:
+        # Hold position through short input gaps, retaining the phase and saved target.
+        if now - max(self.odom_time, self.phase_time) >= ODOM_RECOVERY_TIMEOUT:
             self.finish(f'Docking stopped: odometry lost during {self.phase}')
             return
         odom_limit = FINAL_ODOM_TIMEOUT if self.phase == 'final_approach' else 0.75
