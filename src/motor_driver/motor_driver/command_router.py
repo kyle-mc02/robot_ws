@@ -15,9 +15,9 @@ FORWARD_REQUEST_PER_MPS = 0.05 / (3.0 / 6.9)
 TURN_REQUEST_PER_RAD_PER_SEC = 0.2 / ((math.pi / 2.0) / 1.92)
 
 # Preserve the existing Nav2 command limits. These limits are body velocities.
-NAV2_MAX_FORWARD = 0.29
+NAV2_MAX_FORWARD = 0.32
 NAV2_MAX_REVERSE = 0.10
-NAV2_MAX_YAW_RATE = 0.50
+NAV2_MAX_YAW_RATE = 0.55
 NAV2_PIVOT_START_REQUEST = 0.11
 DOCK_CRAWL_START_REQUEST = 0.016
 

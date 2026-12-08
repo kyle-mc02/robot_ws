@@ -89,11 +89,11 @@ controller_server:
       debug_trajectory_details: false
       min_vel_x: -0.08
       min_vel_y: 0.0
-      max_vel_x: 0.29
+      max_vel_x: 0.32
       max_vel_y: 0.0
-      max_vel_theta: 0.50
+      max_vel_theta: 0.55
       min_speed_xy: 0.0
-      max_speed_xy: 0.29
+      max_speed_xy: 0.32
       min_speed_theta: 0.0
       acc_lim_x: 0.1
       acc_lim_y: 0.0
@@ -262,8 +262,8 @@ velocity_smoother:
     smoothing_frequency: 20.0
     feedback: OPEN_LOOP
     scale_velocities: false
-    max_velocity: [0.29, 0.0, 0.50]
-    min_velocity: [-0.10, 0.0, -0.50]
+    max_velocity: [0.32, 0.0, 0.55]
+    min_velocity: [-0.10, 0.0, -0.55]
     max_accel: [0.1, 0.0, 0.4]
     max_decel: [-0.3, 0.0, -0.8]
     deadband_velocity: [0.0, 0.0, 0.0]

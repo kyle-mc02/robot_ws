@@ -37,7 +37,7 @@ def launch_setup(context):
             'Icp/PointToPlane': 'true', 'Icp/VoxelSize': '.10', 'Icp/Iterations': '10',
             'Icp/MaxCorrespondenceDistance': '1', 'Icp/RangeMin': '.5',
             'Icp/RangeMax': '12', 'Icp/CorrespondenceRatio': '.1',
-            'Icp/MaxTranslation': '.5', 'OdomF2M/ScanMaxSize': '15000',
+            'Icp/MaxTranslation': '.5', 'OdomF2M/ScanMaxSize': '10000',
             'OdomF2M/ScanSubtractRadius': '.10', 'Odom/ResetCountdown': '0'}
     params = {k: ParameterValue(v, value_type=str) for k, v in core.items()}
     params.update(frame_id='base_link', odom_frame_id='odom', publish_tf=True,
