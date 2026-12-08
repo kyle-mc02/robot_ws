@@ -638,17 +638,12 @@ def estimate_dock_face(bgr, depth, k, distortion, dimensions, hsv_low, hsv_high,
     """Find the dock's brown face and validate its footprint against aligned depth."""
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     brown = cv2.inRange(hsv, np.asarray(hsv_low, np.uint8), np.asarray(hsv_high, np.uint8))
-    # Split same-colored objects that touch in the image by their depth.
-    contours = []
-    valid_depth = (depth > 0.15) & (depth < 2.5)
-    for center_depth in np.arange(0.3, 2.5, 0.10):
-        mask = np.where(valid_depth & (np.abs(depth - center_depth) < 0.095), brown, 0)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((23, 23), np.uint8))
-        found, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        contours.extend(heapq.nlargest(3, found, key=cv2.contourArea))
+    # Break thin connections to nearby brown objects before fitting the face.
+    mask = cv2.morphologyEx(brown, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((65, 27), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     best = None
-    for contour in heapq.nlargest(20, contours, key=cv2.contourArea):
+    for contour in heapq.nlargest(8, contours, key=cv2.contourArea):
         area = cv2.contourArea(contour)
         if area < 350:
             continue
@@ -666,7 +661,7 @@ def estimate_dock_face(bgr, depth, k, distortion, dimensions, hsv_low, hsv_high,
         pixels = center + u.ravel()[:, None]*(corners[1]-corners[0]) + v.ravel()[:, None]*(corners[3]-corners[0])
         px, py = np.rint(pixels).astype(int).T
         ranges = depth[py, px]
-        valid = np.isfinite(ranges) & (ranges > 0.15) & (ranges < 3.0)
+        valid = np.isfinite(ranges) & (ranges > 0.15) & (ranges < 2.5)
         if np.count_nonzero(valid) < 60 or np.count_nonzero(brown[py, px]) < 90:
             continue
         ranges = ranges[valid]
