@@ -15,7 +15,7 @@ FORWARD_REQUEST_PER_MPS = 0.05 / (3.0 / 6.9)
 TURN_REQUEST_PER_RAD_PER_SEC = 0.2 / ((math.pi / 2.0) / 1.92)
 
 # Preserve the existing Nav2 command limits. These limits are body velocities.
-NAV2_MAX_FORWARD = 0.32
+NAV2_MAX_FORWARD = 0.40
 NAV2_MAX_REVERSE = 0.10
 NAV2_MAX_YAW_RATE = 0.55
 NAV2_PIVOT_START_REQUEST = 0.11
@@ -24,7 +24,7 @@ DOCK_CRAWL_START_REQUEST = 0.016
 # Bound the nominal track request sent to the driver. These correspond to
 # approximately 122 PWM per side in autonomy.
 AUTONOMOUS_TRACK_LIMIT = 0.038
-STRAIGHT_TRACK_LIMIT = 0.042
+STRAIGHT_TRACK_LIMIT = 0.052
 STRAIGHT_TRAVEL_CONFIRMATION = 0.5
 ODOM_FRESHNESS = 0.3
 ODOM_TIMEOUT = 0.75
@@ -129,7 +129,8 @@ class CommandRouter(Node):
             return self.output
 
         reverse = abs(DOCK_REVERSE_SPEED) if self.mode == 'DOCK' else NAV2_MAX_REVERSE
-        linear_limit = NAV2_MAX_FORWARD if velocity >= 0.0 else reverse
+        forward_limit = NAV2_MAX_FORWARD if limit == STRAIGHT_TRACK_LIMIT else 0.32
+        linear_limit = forward_limit if velocity >= 0.0 else reverse
         scale = max(1.0, abs(velocity) / linear_limit, abs(yaw_rate) / NAV2_MAX_YAW_RATE)
         velocity /= scale
         yaw_rate /= scale
